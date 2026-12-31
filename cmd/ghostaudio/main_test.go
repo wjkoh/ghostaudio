@@ -124,6 +124,9 @@ func TestCLIDaemonSubcommandsAgainstMockServer(t *testing.T) {
 		{"fetch-yt", func() error {
 			return runFetchYT([]string{"--control-addr", addr, "--dest", "/tmp", "https://youtu.be/abc"})
 		}, "POST /api/v1/fetch-yt"},
+		{"fetch-episode", func() error {
+			return runFetchEpisode([]string{"--control-addr", addr, "--show", "Naval", "--title", "Ep1", "--transcribe", "https://example.com/ep1.mp3"})
+		}, "POST /api/v1/fetch-episode"},
 		{"transcribe", func() error {
 			return runTranscribe([]string{"--control-addr", addr, "--lang", "ko", "--force", "media123"})
 		}, "POST /api/v1/transcribe"},
@@ -162,6 +165,9 @@ func TestCLIDaemonSubcommandsAgainstMockServer(t *testing.T) {
 	}
 	if err := runFetchYT([]string{"--control-addr", addr}); err == nil {
 		t.Errorf("expected usage error for runFetchYT")
+	}
+	if err := runFetchEpisode([]string{"--control-addr", addr}); err == nil {
+		t.Errorf("expected usage error for runFetchEpisode")
 	}
 	if err := runTranscribe([]string{"--control-addr", addr}); err == nil {
 		t.Errorf("expected usage error for runTranscribe")

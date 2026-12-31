@@ -444,6 +444,7 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/import-opml", s.handleImportOPML)
 	mux.HandleFunc("POST /api/v1/discover-sonos", s.handleDiscoverSonos)
 	mux.HandleFunc("POST /api/v1/fetch-yt", s.handleFetchYT)
+	mux.HandleFunc("POST /api/v1/fetch-episode", s.handleFetchEpisode)
 	mux.HandleFunc("POST /api/v1/transcribe", s.handleTranscribe)
 
 	return loopbackGuard(mux)
@@ -558,6 +559,91 @@ func (s *Server) handleFetchYT(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFetchEpisode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EnclosureURL  string `json:"enclosure_url"`
+		ShowTitle     string `json:"show_title"`
+		Title         string `json:"title"`
+		GUID          string `json:"guid"`
+		TranscriptURL string `json:"transcript_url"`
+		DestDir       string `json:"dest_dir"`
+		Transcribe    bool   `json:"transcribe"`
+		LanguageHint  string `json:"language_hint"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.EnclosureURL) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide enclosure_url"))
+		return
+	}
+	dest := req.DestDir
+	if dest == "" && len(s.cfg.LibraryRoots) > 0 {
+		dest = filepath.Join(s.cfg.LibraryRoots[0], "podcasts")
+	}
+	if dest == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide dest_dir or configure library_roots"))
+		return
+	}
+
+	res, err := rss.FetchEpisode(r.Context(), nil, req.EnclosureURL, req.ShowTitle, req.Title, req.TranscriptURL, dest)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	_, _ = s.ScanAndPersist()
+
+	var mediaID string
+	for _, it := range s.catalog.List() {
+		if it.Path == res.AudioPath {
+			mediaID = it.ID
+			break
+		}
+	}
+
+	transcriptSource := res.TranscriptSource
+	segCount := len(res.Segments)
+	if s.store != nil && mediaID != "" {
+		if len(res.Segments) > 0 {
+			_ = s.store.ReplaceTranscriptSegments(mediaID, "rss", res.Segments)
+			s.catalog.SetTranscriptStatus(mediaID, "rss")
+		} else if req.Transcribe && s.cfg.AllowsAutoTranscribe("podcast") {
+			if apiKey, _, keyErr := s.cfg.ResolveGeminiAPIKey(); keyErr == nil {
+				item, ok := s.catalog.Get(mediaID)
+				day := time.Now().UTC().Format("2006-01-02")
+				used, _ := s.store.DailyTranscribedMinutes(day)
+				durMins := item.DurationSec / 60.0
+				if ok && (s.cfg.MaxTranscribeMinsPerDay <= 0 || used+durMins <= float64(s.cfg.MaxTranscribeMinsPerDay)) {
+					client := transcribe.NewGeminiClient(apiKey)
+					if segs, tErr := client.TranscribeFile(r.Context(), item.Path, transcribe.Options{LanguageHint: req.LanguageHint}); tErr == nil && len(segs) > 0 {
+						_ = s.store.ReplaceTranscriptSegments(mediaID, "gemini", segs)
+						s.catalog.SetTranscriptStatus(mediaID, "gemini")
+						_ = s.store.RecordTranscribedMinutes(day, durMins)
+						transcriptSource = "gemini"
+						segCount = len(segs)
+					}
+				}
+			}
+		}
+		if req.GUID != "" {
+			_ = s.store.UpsertEpisode(store.Episode{
+				GUID:          req.GUID,
+				ShowTitle:     req.ShowTitle,
+				Title:         req.Title,
+				EnclosureURL:  req.EnclosureURL,
+				TranscriptURL: req.TranscriptURL,
+				MediaID:       mediaID,
+				Source:        "rss",
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"media_id":          mediaID,
+		"audio_path":        res.AudioPath,
+		"size_bytes":        res.SizeBytes,
+		"transcript_source": transcriptSource,
+		"segments":          segCount,
+	})
 }
 
 func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {

@@ -78,6 +78,8 @@ func main() {
 		err = runSyncApplePodcasts(os.Args[2:])
 	case "fetch-yt":
 		err = runFetchYT(os.Args[2:])
+	case "fetch-episode":
+		err = runFetchEpisode(os.Args[2:])
 	case "transcribe":
 		err = runTranscribe(os.Args[2:])
 	case "doctor":
@@ -505,6 +507,37 @@ func runFetchYT(args []string) error {
 	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/fetch-yt", map[string]any{"url": fs.Arg(0), "dest_dir": dest})
 }
 
+func runFetchEpisode(args []string) error {
+	cfg := config.Default()
+	var showTitle, epTitle, guid, transcriptURL, dest, lang string
+	var doTranscribe bool
+	fs := flag.NewFlagSet("fetch-episode", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&showTitle, "show", "", "podcast show title")
+	fs.StringVar(&epTitle, "title", "", "episode title")
+	fs.StringVar(&guid, "guid", "", "optional RSS episode GUID")
+	fs.StringVar(&transcriptURL, "transcript-url", "", "optional Podcasting 2.0 VTT/SRT transcript URL")
+	fs.StringVar(&dest, "dest", "", "optional destination directory")
+	fs.BoolVar(&doTranscribe, "transcribe", false, "transcribe via Gemini Transcribe 1 when no free RSS transcript exists")
+	fs.StringVar(&lang, "lang", "", "optional primary language hint (e.g. en, ko)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio fetch-episode [--show NAME] [--title TITLE] [--transcript-url URL] [--transcribe] <enclosure-url>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/fetch-episode", map[string]any{
+		"enclosure_url":  fs.Arg(0),
+		"show_title":     showTitle,
+		"title":          epTitle,
+		"guid":           guid,
+		"transcript_url": transcriptURL,
+		"dest_dir":       dest,
+		"transcribe":     doTranscribe,
+		"language_hint":  lang,
+	})
+}
+
 func runTranscribe(args []string) error {
 	cfgPath := config.DefaultConfigPath()
 	cfg, err := config.LoadOrDefault(cfgPath)
@@ -714,6 +747,7 @@ Usage:
   ghostaudio import-opml <file.opml>         Import podcast subscriptions from any OPML file
   ghostaudio sync-apple-podcasts             One-shot read-only export & import from macOS Apple Podcasts
   ghostaudio fetch-yt <youtube-url>          Download native M4A audio, chapters, and captions
+  ghostaudio fetch-episode <enclosure-url>   Download podcast episode audio and optional transcript
   ghostaudio transcribe [--force] <media-id> Transcribe via Gemini Transcribe 1
   ghostaudio doctor                          Verify media roots and optional integrations
 `)
