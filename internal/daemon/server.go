@@ -36,13 +36,14 @@ import (
 // zones, loopback control + read-only Streamable HTTP MCP, and optional
 // HMAC-tokenized LAN media streaming.
 type Server struct {
-	cfg        config.Config
-	version    string
-	startedAt  time.Time
-	streamKey  []byte
-	catalog    *library.Catalog
-	store      *store.Store
-	mcpHandler http.Handler
+	cfg            config.Config
+	version        string
+	startedAt      time.Time
+	streamKey      []byte
+	catalog        *library.Catalog
+	store          *store.Store
+	mcpHandler     http.Handler
+	newTranscriber func(apiKey string) transcribe.Transcriber
 
 	mu          sync.RWMutex
 	streams     map[string]string // deterministic HMAC token -> validated absolute audio file path
@@ -79,12 +80,15 @@ func New(cfg config.Config, version string) (*Server, error) {
 		return nil, err
 	}
 	srv := &Server{
-		cfg:         cfg,
-		version:     version,
-		startedAt:   time.Now().UTC(),
-		streamKey:   key,
-		catalog:     library.NewCatalog(cfg),
-		store:       st,
+		cfg:       cfg,
+		version:   version,
+		startedAt: time.Now().UTC(),
+		streamKey: key,
+		catalog:   library.NewCatalog(cfg),
+		store:     st,
+		newTranscriber: func(apiKey string) transcribe.Transcriber {
+			return transcribe.NewGeminiClient(apiKey)
+		},
 		streams:     make(map[string]string),
 		zones:       map[string]player.ZonePlayer{"mac-local": localPl},
 		activeMedia: make(map[string]activeZoneMedia),
@@ -427,9 +431,13 @@ func (s *Server) ControlHandler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /api/v1/play", s.handlePlay)
-	mux.HandleFunc("POST /api/v1/pause", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Pause(ctx) }))
+	mux.HandleFunc("POST /api/v1/pause", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error {
+		s.saveActiveZoneBookmark(ctx, p)
+		return p.Pause(ctx)
+	}))
 	mux.HandleFunc("POST /api/v1/resume", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Resume(ctx) }))
 	mux.HandleFunc("POST /api/v1/stop", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error {
+		s.saveActiveZoneBookmark(ctx, p)
 		s.mu.Lock()
 		delete(s.activeMedia, p.ID())
 		s.mu.Unlock()
@@ -464,14 +472,15 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	title := strings.TrimSpace(req.Title)
-	var author string
+	var author, feedErrStr string
+	episodesImported := 0
 	if ch, err := rss.FetchFeed(r.Context(), nil, req.FeedURL, 20); err == nil {
 		if title == "" {
 			title = ch.Title
 		}
 		author = ch.Author
 		for _, ep := range ch.Episodes {
-			_ = s.store.UpsertEpisode(store.Episode{
+			if err := s.store.UpsertEpisode(store.Episode{
 				GUID:          ep.GUID,
 				FeedURL:       req.FeedURL,
 				ShowTitle:     title,
@@ -480,8 +489,12 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 				TranscriptURL: ep.TranscriptURL,
 				DurationSec:   ep.DurationSec,
 				Source:        "rss",
-			})
+			}); err == nil {
+				episodesImported++
+			}
 		}
+	} else {
+		feedErrStr = err.Error()
 	}
 	if title == "" {
 		title = req.FeedURL
@@ -491,7 +504,17 @@ func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, sub)
+	resp := map[string]any{
+		"feed_url":          sub.FeedURL,
+		"title":             sub.Title,
+		"author":            sub.Author,
+		"source":            sub.Source,
+		"episodes_imported": episodesImported,
+	}
+	if feedErrStr != "" {
+		resp["feed_error"] = feedErrStr
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
@@ -543,6 +566,10 @@ func (s *Server) handleFetchYT(w http.ResponseWriter, r *http.Request) {
 	if dest == "" && len(s.cfg.LibraryRoots) > 0 {
 		dest = filepath.Join(s.cfg.LibraryRoots[0], "youtube")
 	}
+	if s.cfg.IsExcludedPath(dest) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("dest_dir is inside excluded_roots"))
+		return
+	}
 	res, err := youtube.Fetch(r.Context(), s.cfg, req.URL, dest)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
@@ -584,6 +611,10 @@ func (s *Server) handleFetchEpisode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide dest_dir or configure library_roots"))
 		return
 	}
+	if s.cfg.IsExcludedPath(dest) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("dest_dir is inside excluded_roots"))
+		return
+	}
 
 	res, err := rss.FetchEpisode(r.Context(), nil, req.EnclosureURL, req.ShowTitle, req.Title, req.TranscriptURL, dest)
 	if err != nil {
@@ -602,19 +633,30 @@ func (s *Server) handleFetchEpisode(w http.ResponseWriter, r *http.Request) {
 
 	transcriptSource := res.TranscriptSource
 	segCount := len(res.Segments)
+	var transcriptErr string
 	if s.store != nil && mediaID != "" {
 		if len(res.Segments) > 0 {
 			_ = s.store.ReplaceTranscriptSegments(mediaID, "rss", res.Segments)
 			s.catalog.SetTranscriptStatus(mediaID, "rss")
-		} else if req.Transcribe && s.cfg.AllowsAutoTranscribe("podcast") {
-			if apiKey, _, keyErr := s.cfg.ResolveGeminiAPIKey(); keyErr == nil {
+		} else if req.Transcribe {
+			if !s.cfg.AllowsAutoTranscribe("podcast") {
+				transcriptErr = "podcast auto-transcription disabled by config"
+			} else if apiKey, _, keyErr := s.cfg.ResolveGeminiAPIKey(); keyErr != nil {
+				transcriptErr = keyErr.Error()
+			} else {
 				item, ok := s.catalog.Get(mediaID)
 				day := time.Now().UTC().Format("2006-01-02")
 				used, _ := s.store.DailyTranscribedMinutes(day)
 				durMins := item.DurationSec / 60.0
-				if ok && (s.cfg.MaxTranscribeMinsPerDay <= 0 || used+durMins <= float64(s.cfg.MaxTranscribeMinsPerDay)) {
-					client := transcribe.NewGeminiClient(apiKey)
-					if segs, tErr := client.TranscribeFile(r.Context(), item.Path, transcribe.Options{LanguageHint: req.LanguageHint}); tErr == nil && len(segs) > 0 {
+				if !ok {
+					transcriptErr = "downloaded file not found in catalog"
+				} else if s.cfg.MaxTranscribeMinsPerDay > 0 && used+durMins > float64(s.cfg.MaxTranscribeMinsPerDay) {
+					transcriptErr = fmt.Sprintf("daily transcription cap (%d min) would be exceeded", s.cfg.MaxTranscribeMinsPerDay)
+				} else {
+					client := s.newTranscriber(apiKey)
+					if segs, tErr := client.TranscribeFile(r.Context(), item.Path, transcribe.Options{LanguageHint: req.LanguageHint}); tErr != nil {
+						transcriptErr = tErr.Error()
+					} else if len(segs) > 0 {
 						_ = s.store.ReplaceTranscriptSegments(mediaID, "gemini", segs)
 						s.catalog.SetTranscriptStatus(mediaID, "gemini")
 						_ = s.store.RecordTranscribedMinutes(day, durMins)
@@ -637,13 +679,17 @@ func (s *Server) handleFetchEpisode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"media_id":          mediaID,
 		"audio_path":        res.AudioPath,
 		"size_bytes":        res.SizeBytes,
 		"transcript_source": transcriptSource,
 		"segments":          segCount,
-	})
+	}
+	if transcriptErr != "" {
+		resp["transcript_error"] = transcriptErr
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
@@ -683,7 +729,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	client := transcribe.NewGeminiClient(apiKey)
+	client := s.newTranscriber(apiKey)
 	segs, err := client.TranscribeFile(r.Context(), item.Path, transcribe.Options{LanguageHint: req.LanguageHint})
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
@@ -820,11 +866,41 @@ func (s *Server) handleSeek(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
+	if req.Sec < 0 {
+		req.Sec = 0
+	}
 	if err := p.Seek(r.Context(), req.Sec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if s.store != nil {
+		s.mu.RLock()
+		am := s.activeMedia[p.ID()]
+		s.mu.RUnlock()
+		if am.MediaID != "" {
+			_ = s.store.SaveBookmark(am.MediaID, req.Sec)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "zone_id": p.ID(), "sec": req.Sec})
+}
+
+func (s *Server) saveActiveZoneBookmark(ctx context.Context, p player.ZonePlayer) {
+	if s.store == nil || p == nil {
+		return
+	}
+	st, err := p.Status(ctx)
+	if err != nil || st.PositionSec <= 0 {
+		return
+	}
+	mediaID := st.MediaID
+	if mediaID == "" {
+		s.mu.RLock()
+		mediaID = s.activeMedia[p.ID()].MediaID
+		s.mu.RUnlock()
+	}
+	if mediaID != "" {
+		_ = s.store.SaveBookmark(mediaID, st.PositionSec)
+	}
 }
 
 func (s *Server) handleVolume(w http.ResponseWriter, r *http.Request) {

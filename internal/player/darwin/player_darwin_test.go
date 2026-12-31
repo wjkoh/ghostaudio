@@ -205,11 +205,20 @@ func TestHighRes24Bit192kHzProbeAndSlice(t *testing.T) {
 }
 
 func TestDarwinPlayerStateLifecycle(t *testing.T) {
-	p, err := NewPlayer("mac-test", "Mac Test")
+	p, err := NewPlayer("", "")
 	if err != nil {
 		t.Fatalf("NewPlayer: %v", err)
 	}
 	defer p.Close()
+	if p.ID() != "mac-local" || p.Name() != "Mac Local Speaker" || p.Kind() != "darwin" {
+		t.Fatalf("unexpected defaults: id=%q name=%q kind=%q", p.ID(), p.Name(), p.Kind())
+	}
+	if err := p.Play(t.Context(), "/nonexistent/missing.wav", "Missing", 0); err == nil {
+		t.Fatalf("expected Play error on missing file")
+	}
+	if err := p.Seek(t.Context(), 5.0); err == nil {
+		t.Fatalf("expected Seek error when no file is loaded")
+	}
 
 	if err := p.SetVolume(t.Context(), 55); err != nil {
 		t.Fatalf("SetVolume: %v", err)

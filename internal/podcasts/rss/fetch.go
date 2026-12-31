@@ -25,6 +25,8 @@ type FetchEpisodeResult struct {
 	SizeBytes        int64                `json:"size_bytes"`
 }
 
+const maxEpisodeDownloadBytes = 1 << 30 // 1 GiB safety cap against runaway streams
+
 // FetchEpisode downloads a podcast enclosure URL (MP3/M4A/WAV/FLAC) into
 // destDir via streaming HTTP without buffering the whole file in memory, and
 // optionally fetches and parses a Podcasting 2.0 VTT/SRT transcript URL.
@@ -43,6 +45,21 @@ func FetchEpisode(ctx context.Context, httpClient *http.Client, enclosureURL, sh
 		return FetchEpisodeResult{}, err
 	}
 
+	// Reuse previously downloaded episode if the deterministic URL-hashed file already exists.
+	for _, candExt := range []string{".mp3", ".m4a", ".m4b", ".wav", ".flac"} {
+		cand := filepath.Join(destDir, buildEpisodeFilename(showTitle, epTitle, enclosureURL, candExt))
+		if st, statErr := os.Stat(cand); statErr == nil && !st.IsDir() && st.Size() > 0 {
+			res := FetchEpisodeResult{AudioPath: cand, SizeBytes: st.Size()}
+			if strings.TrimSpace(transcriptURL) != "" {
+				if segs, err := FetchTranscript(ctx, httpClient, transcriptURL); err == nil && len(segs) > 0 {
+					res.TranscriptSource = "rss"
+					res.Segments = segs
+				}
+			}
+			return res, nil
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, enclosureURL, nil)
 	if err != nil {
 		return FetchEpisodeResult{}, err
@@ -58,7 +75,11 @@ func FetchEpisode(ctx context.Context, httpClient *http.Client, enclosureURL, sh
 		return FetchEpisodeResult{}, fmt.Errorf("download episode HTTP %d", resp.StatusCode)
 	}
 
-	ext := audioExtFromURLOrMIME(u.Path, resp.Header.Get("Content-Type"))
+	finalPath := u.Path
+	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Path != "" {
+		finalPath = resp.Request.URL.Path
+	}
+	ext := audioExtFromURLOrMIME(finalPath, resp.Header.Get("Content-Type"))
 	fileName := buildEpisodeFilename(showTitle, epTitle, enclosureURL, ext)
 	outPath := filepath.Join(destDir, fileName)
 	tmpPath := outPath + ".part"
@@ -67,7 +88,7 @@ func FetchEpisode(ctx context.Context, httpClient *http.Client, enclosureURL, sh
 	if err != nil {
 		return FetchEpisodeResult{}, err
 	}
-	n, copyErr := io.Copy(f, resp.Body)
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, maxEpisodeDownloadBytes))
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)

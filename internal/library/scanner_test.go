@@ -73,6 +73,23 @@ func TestCatalogScanSearchAndExclusions(t *testing.T) {
 	if len(masters) != 1 || masters[0].SonosCompatible {
 		t.Fatalf("expected 1 non-Sonos hi-res master, got: %+v", masters)
 	}
+
+	// SetTranscriptStatus updates cached item status cleanly.
+	id := sonosOnly[0].ID
+	cat.SetTranscriptStatus(id, "gemini")
+	if it, ok := cat.Get(id); !ok || it.TranscriptStatus != "gemini" {
+		t.Fatalf("expected transcript_status='gemini', got (%+v, %v)", it, ok)
+	}
+	cat.SetTranscriptStatus("", "") // no-op safety check
+
+	for _, ext := range []string{".flac", ".m4a", ".m4b", ".mp3", ".wav", ".aiff"} {
+		if !isSupportedAudioExt(ext) {
+			t.Errorf("expected %s supported", ext)
+		}
+	}
+	if isSupportedAudioExt(".txt") {
+		t.Errorf("expected .txt unsupported")
+	}
 }
 
 func TestReadFLACBitDepthAndClassification(t *testing.T) {

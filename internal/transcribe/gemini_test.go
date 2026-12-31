@@ -247,4 +247,52 @@ func TestGeminiClientRealTranscodeChunkingAndFallbacks(t *testing.T) {
 	if len(spkSegs) != 2 || spkSegs[0].Speaker != "spk:0" || spkSegs[1].Speaker != "spk:1" {
 		t.Fatalf("expected speaker split, got %+v", spkSegs)
 	}
+
+	// Zero-value GeminiClient getters return safe defaults.
+	zero := &GeminiClient{}
+	if zero.baseURL() != DefaultGeminiBaseURL || zero.modelName() != DefaultGeminiModel || zero.maxChunkSec() != DefaultMaxChunkSec || zero.pollInterval() <= 0 || zero.httpClient() == nil {
+		t.Fatalf("unexpected zero-value GeminiClient defaults")
+	}
+
+	// Failure paths: file processing FAILED and interaction failed.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/v1beta/files"):
+			_, _ = w.Write([]byte(`{"file":{"name":"files/bad","uri":"https://example.com/files/bad","state":"PROCESSING"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1beta/files/bad":
+			_, _ = w.Write([]byte(`{"name":"files/bad","state":"FAILED"}`))
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer failSrv.Close()
+	fc := NewGeminiClient("test-key")
+	fc.BaseURL = failSrv.URL
+	fc.HTTP = failSrv.Client()
+	fc.SkipTranscode = true
+	fc.PollInterval = 2 * time.Millisecond
+	if _, err := fc.TranscribeFile(context.Background(), wavPath, Options{}); err == nil {
+		t.Fatalf("expected error when uploaded file state is FAILED")
+	}
+
+	interFailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/v1beta/files"):
+			_, _ = w.Write([]byte(`{"file":{"name":"files/f2","uri":"https://example.com/files/f2","state":"ACTIVE"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/interactions":
+			_, _ = w.Write([]byte(`{"id":"bad","status":"failed","error":{"message":"audio corrupt"}}`))
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer interFailSrv.Close()
+	fc2 := NewGeminiClient("test-key")
+	fc2.BaseURL = interFailSrv.URL
+	fc2.HTTP = interFailSrv.Client()
+	fc2.SkipTranscode = true
+	if _, err := fc2.TranscribeFile(context.Background(), wavPath, Options{}); err == nil || !strings.Contains(err.Error(), "audio corrupt") {
+		t.Fatalf("expected interaction failed error, got %v", err)
+	}
 }

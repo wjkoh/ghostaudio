@@ -220,4 +220,14 @@ func TestRunSyncApplePodcastsCLI(t *testing.T) {
 			t.Fatalf("expected output %s: %v", f, err)
 		}
 	}
+
+	// runTranscribe --local validation error paths (missing media_id, bad config in runServe).
+	if err := runTranscribe([]string{"--local", "--config", cfgPath, "nonexistent-id"}); err == nil {
+		t.Fatalf("expected error for missing media_id in local transcribe")
+	}
+	badCfg := filepath.Join(tmp, "bad.yaml")
+	_ = os.WriteFile(badCfg, []byte(":::bad-yaml\n\t["), 0o600)
+	if err := runServe([]string{"--config", badCfg}); err == nil {
+		t.Fatalf("expected error for malformed config in runServe")
+	}
 }

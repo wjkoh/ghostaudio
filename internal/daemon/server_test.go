@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -271,4 +273,216 @@ func TestLoopbackOriginUserinfoSpoofAndHandlers(t *testing.T) {
 	_ = srv.Store().ReplaceTranscriptSegments("m-hydrated", "gemini", []transcribe.Segment{{StartSec: 0, EndSec: 1, Text: "hi"}})
 	_ = srv.Store().SaveBookmark("m-hydrated", 12)
 	_ = time.Second
+}
+
+type fakeZonePlayer struct {
+	id      string
+	name    string
+	kind    string
+	state   string
+	posSec  float64
+	seekSec float64
+}
+
+func (f *fakeZonePlayer) ID() string   { return f.id }
+func (f *fakeZonePlayer) Name() string { return f.name }
+func (f *fakeZonePlayer) Kind() string { return f.kind }
+func (f *fakeZonePlayer) Play(_ context.Context, _ string, _ string, startSec float64) error {
+	f.state = "PLAYING"
+	f.posSec = startSec
+	return nil
+}
+func (f *fakeZonePlayer) Pause(_ context.Context) error  { f.state = "PAUSED"; return nil }
+func (f *fakeZonePlayer) Resume(_ context.Context) error { f.state = "PLAYING"; return nil }
+func (f *fakeZonePlayer) Stop(_ context.Context) error   { f.state = "STOPPED"; return nil }
+func (f *fakeZonePlayer) Seek(_ context.Context, sec float64) error {
+	f.seekSec = sec
+	f.posSec = sec
+	return nil
+}
+func (f *fakeZonePlayer) SetVolume(_ context.Context, _ int) error               { return nil }
+func (f *fakeZonePlayer) SetRate(_ context.Context, _ float64) error             { return nil }
+func (f *fakeZonePlayer) SetSleepTimer(_ context.Context, _ time.Duration) error { return nil }
+func (f *fakeZonePlayer) Status(_ context.Context) (api.ZoneStatus, error) {
+	return api.ZoneStatus{
+		ZoneID:      f.id,
+		Name:        f.name,
+		Kind:        f.kind,
+		State:       f.state,
+		PositionSec: f.posSec,
+		DurationSec: 120,
+		Volume:      30,
+		Rate:        1.0,
+	}, nil
+}
+
+type stubTranscriber struct {
+	segs []transcribe.Segment
+	err  error
+}
+
+func (s stubTranscriber) Name() string { return "stub" }
+func (s stubTranscriber) TranscribeFile(_ context.Context, _ string, _ transcribe.Options) ([]transcribe.Segment, error) {
+	return s.segs, s.err
+}
+
+func writeMiniWAV(t *testing.T, path string, sec float64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const sr = 16000
+	frames := int(sec * sr)
+	dataBytes := frames * 2
+	buf := make([]byte, 44+dataBytes)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataBytes))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], 1)
+	binary.LittleEndian.PutUint32(buf[24:28], sr)
+	binary.LittleEndian.PutUint32(buf[28:32], sr*2)
+	binary.LittleEndian.PutUint16(buf[32:34], 2)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataBytes))
+	for i := 0; i < frames; i++ {
+		v := int16(math.Sin(2*math.Pi*440*float64(i)/sr) * 8000)
+		binary.LittleEndian.PutUint16(buf[44+i*2:44+i*2+2], uint16(v))
+	}
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFetchEpisodeTranscribeSeekBookmarksAndHelpers(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "lib")
+	exclDir := filepath.Join(tmp, "private")
+	musicPath := filepath.Join(libDir, "music", "track.wav")
+	podPath := filepath.Join(libDir, "podcasts", "ep.wav")
+	writeMiniWAV(t, musicPath, 1.5)
+	writeMiniWAV(t, podPath, 1.5)
+
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.LibraryRoots = []string{libDir}
+	cfg.ExcludedRoots = []string{exclDir}
+	cfg.SonosEnabled = false
+
+	srv, err := New(cfg, "0.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	srv.newTranscriber = func(string) transcribe.Transcriber {
+		return stubTranscriber{segs: []transcribe.Segment{{StartSec: 0.2, EndSec: 1.0, Text: "Transcribed segment"}}}
+	}
+	if n, err := srv.ScanAndPersist(); err != nil || n != 2 {
+		t.Fatalf("ScanAndPersist = (%d, %v), want 2", n, err)
+	}
+
+	var musicID, podID string
+	for _, it := range srv.Catalog().List() {
+		if it.Path == musicPath {
+			musicID = it.ID
+		}
+		if it.Path == podPath {
+			podID = it.ID
+		}
+	}
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7440"+path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ControlHandler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Register fake zone to test play, seek bookmark persistence, pause bookmark persistence, and ZoneStatuses.
+	fp := &fakeZonePlayer{id: "study", name: "Study", kind: "darwin", state: "STOPPED"}
+	srv.RegisterZone(fp)
+	if rec := do(http.MethodPost, "/api/v1/play", `{"zone_id":"study","media_id":"`+podID+`","start_sec":-5}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/play = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, "/api/v1/seek", `{"zone_id":"study","sec":42.5}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/seek = %d: %s", rec.Code, rec.Body.String())
+	}
+	if pos, ok, _ := srv.Store().GetBookmark(podID); !ok || pos != 42.5 {
+		t.Fatalf("expected bookmark 42.5 after seek, got (%v, %v)", pos, ok)
+	}
+	// Pause saves updated playhead bookmark.
+	fp.posSec = 55.0
+	if rec := do(http.MethodPost, "/api/v1/pause", `{"zone_id":"study"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/pause = %d", rec.Code)
+	}
+	if pos, ok, _ := srv.Store().GetBookmark(podID); !ok || pos != 55.0 {
+		t.Fatalf("expected bookmark 55.0 after pause, got (%v, %v)", pos, ok)
+	}
+
+	// Transcribe: music requires force=true, podcast succeeds automatically, catalog status updates.
+	if rec := do(http.MethodPost, "/api/v1/transcribe", `{"media_id":"`+musicID+`"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for music without force, got %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/transcribe", `{"media_id":"`+podID+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/transcribe podcast = %d: %s", rec.Code, rec.Body.String())
+	}
+	if it, _ := srv.Catalog().Get(podID); it.TranscriptStatus != "gemini" {
+		t.Fatalf("expected catalog transcript_status='gemini', got %q", it.TranscriptStatus)
+	}
+
+	// Daily cap enforcement on transcribe.
+	day := time.Now().UTC().Format("2006-01-02")
+	_ = srv.Store().RecordTranscribedMinutes(day, 500)
+	if rec := do(http.MethodPost, "/api/v1/transcribe", `{"media_id":"`+podID+`"}`); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 daily cap exceeded, got %d", rec.Code)
+	}
+
+	// Reset daily usage via new server for fetch-episode + fetch-yt + discover-sonos tests.
+	epWavBytes, _ := os.ReadFile(podPath)
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ep.wav":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(epWavBytes)
+		case "/ep.vtt":
+			_, _ = w.Write([]byte("WEBVTT\n\n00:00:00.500 --> 00:00:01.200\nRSS VTT line\n"))
+		}
+	}))
+	defer mediaSrv.Close()
+
+	// Excluded dest_dir must be rejected with 403.
+	if rec := do(http.MethodPost, "/api/v1/fetch-episode", `{"enclosure_url":"`+mediaSrv.URL+`/ep.wav","dest_dir":"`+exclDir+`"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 excluded dest_dir on fetch-episode, got %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/fetch-yt", `{"url":"https://youtu.be/abc","dest_dir":"`+exclDir+`"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 excluded dest_dir on fetch-yt, got %d", rec.Code)
+	}
+	// Successful fetch-episode with free RSS VTT transcript.
+	recEp := do(http.MethodPost, "/api/v1/fetch-episode", `{"enclosure_url":"`+mediaSrv.URL+`/ep.wav","show_title":"Naval","title":"Episode Test","guid":"g-ep-1","transcript_url":"`+mediaSrv.URL+`/ep.vtt"}`)
+	if recEp.Code != http.StatusOK || !strings.Contains(recEp.Body.String(), `"transcript_source":"rss"`) {
+		t.Fatalf("POST /api/v1/fetch-episode = %d: %s", recEp.Code, recEp.Body.String())
+	}
+	// fetch-episode with transcribe=true surfaces transcript_error when cap is exceeded.
+	recEpCap := do(http.MethodPost, "/api/v1/fetch-episode", `{"enclosure_url":"`+mediaSrv.URL+`/ep.wav","show_title":"Naval","title":"Episode Cap","transcribe":true}`)
+	if recEpCap.Code != http.StatusOK || !strings.Contains(recEpCap.Body.String(), `"transcript_error"`) {
+		t.Fatalf("expected transcript_error surfaced on cap breach, got %d: %s", recEpCap.Code, recEpCap.Body.String())
+	}
+
+	// DiscoverSonos endpoint when SonosEnabled=false returns 200 with discovered=0.
+	if rec := do(http.MethodPost, "/api/v1/discover-sonos", ""); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/discover-sonos = %d", rec.Code)
+	}
+
+	// Helper unit coverage: mimeForAudio & ephemeral stream key.
+	if mimeForAudio("a.flac") != "audio/flac" || mimeForAudio("a.m4b") != "audio/mp4" || mimeForAudio("a.mp3") != "audio/mpeg" || mimeForAudio("a.wav") != "audio/wav" || mimeForAudio("a.bin") != "" {
+		t.Fatalf("unexpected mimeForAudio results")
+	}
+	if key, err := loadOrCreateStreamKey(""); err != nil || len(key) != 32 {
+		t.Fatalf("ephemeral loadOrCreateStreamKey failed: len=%d err=%v", len(key), err)
+	}
 }

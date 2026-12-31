@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 
@@ -141,5 +142,20 @@ func TestReadExportWriteAndImportSchemaResilient(t *testing.T) {
 	unsubOnly := &Export{Shows: []Show{{Title: "Fallback", FeedURL: "https://example.com/fb.xml", Subscribed: &zero}}}
 	if n, err := unsubOnly.WriteFiles(filepath.Join(dir, "fb.json"), filepath.Join(dir, "fb.opml")); err != nil || n != 1 {
 		t.Fatalf("unsubscribed fallback = (%d, %v), want (1, nil)", n, err)
+	}
+
+	// appleTimestampUnixAny covers every SQLite driver type.
+	if appleTimestampUnixAny(nil) != 0 ||
+		appleTimestampUnixAny(float64(0)) != 0 ||
+		appleTimestampUnixAny(int64(0)) != 0 ||
+		appleTimestampUnixAny(time.Time{}) != 0 ||
+		appleTimestampUnixAny("unsupported") != 0 {
+		t.Fatalf("expected 0 for zero/empty/unsupported timestamps")
+	}
+	if got := appleTimestampUnixAny(int64(100)); got != appleCoreDataEpochUnix+100 {
+		t.Fatalf("int64 timestamp = %d", got)
+	}
+	if got := appleTimestampUnixAny(time.Unix(100, 0).UTC()); got != appleCoreDataEpochUnix+100 {
+		t.Fatalf("time.Time timestamp = %d", got)
 	}
 }

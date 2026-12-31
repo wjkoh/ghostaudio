@@ -51,4 +51,29 @@ func TestFetchEpisodeAudioAndPodcast20Transcript(t *testing.T) {
 	if _, err := FetchEpisode(context.Background(), srv.Client(), "file:///etc/passwd", "Show", "Ep", "", dest); err == nil {
 		t.Fatalf("expected error for non-http scheme")
 	}
+	if _, err := FetchEpisode(context.Background(), srv.Client(), "", "Show", "Ep", "", dest); err == nil {
+		t.Fatalf("expected error for empty URL")
+	}
+
+	// Second call reuses existing downloaded file cleanly without re-fetching.
+	reused, err := FetchEpisode(context.Background(), srv.Client(), srv.URL+"/ep.m4a", "Benchmark / Uncapped", "Episode #5: AI Infra?", srv.URL+"/ep.vtt", dest)
+	if err != nil || reused.AudioPath != res.AudioPath || len(reused.Segments) != 1 {
+		t.Fatalf("expected cached reuse, got (%+v, %v)", reused, err)
+	}
+
+	// Helper unit coverage for audioExtFromURLOrMIME, long filename truncation, and transcript errors.
+	if audioExtFromURLOrMIME("/stream", "audio/mp4") != ".m4a" ||
+		audioExtFromURLOrMIME("/stream", "audio/wav") != ".wav" ||
+		audioExtFromURLOrMIME("/stream", "audio/flac") != ".flac" ||
+		audioExtFromURLOrMIME("/stream", "application/octet-stream") != ".mp3" ||
+		audioExtFromURLOrMIME("/track.flac", "") != ".flac" {
+		t.Fatalf("unexpected audioExtFromURLOrMIME mappings")
+	}
+	longName := buildEpisodeFilename(strings.Repeat("Show", 30), strings.Repeat("Title", 30), "https://example.com/a.mp3", ".mp3")
+	if len([]rune(longName)) > 115 {
+		t.Fatalf("expected truncated filename, got len=%d (%s)", len([]rune(longName)), longName)
+	}
+	if _, err := FetchTranscript(context.Background(), srv.Client(), srv.URL+"/missing"); err == nil {
+		t.Fatalf("expected error for HTTP 404 transcript")
+	}
 }
