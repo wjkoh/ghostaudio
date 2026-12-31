@@ -1,0 +1,15 @@
+# Binaries and build outputs
+/bin/
+/result
+/result-*
+*.test
+*.out
+
+# macOS and editor artifacts
+.DS_Store
+._*
+.direnv/
+
+# Local caches and state
+/.cache/
+/testdata/tmp/

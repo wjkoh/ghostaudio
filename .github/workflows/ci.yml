@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-darwin:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Format check
+        run: test -z "$(gofmt -l .)"
+      - name: Vet and race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Build CGO binary
+        run: |
+          CGO_ENABLED=1 go build -trimpath -o ./bin/ghostaudio ./cmd/ghostaudio
+          ./bin/ghostaudio version

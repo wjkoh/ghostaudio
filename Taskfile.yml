@@ -1,0 +1,68 @@
+version: '3'
+
+vars:
+  APP_BUNDLE: '{{.HOME}}/Applications/GhostAudio.app'
+  STATE_DIR: '{{.HOME}}/.local/state/ghostaudio'
+  CODESIGN_IDENTITY: 'GhostAudio Local CodeSign'
+
+tasks:
+  test:
+    desc: Run go vet and race-enabled unit tests
+    cmds:
+      - go vet ./...
+      - go test -race -count=1 ./...
+
+  build:
+    desc: Build macOS-native ghostaudio binary with CGO enabled
+    deps: [test]
+    cmds:
+      - mkdir -p bin
+      - CGO_ENABLED=1 go build -trimpath -ldflags="-s -w -X main.version=0.1.0" -o ./bin/ghostaudio ./cmd/ghostaudio
+
+  fmt:
+    desc: Format Go source files
+    cmds:
+      - gofmt -w .
+
+  install:
+    desc: Package pure signed GhostAudio.app bundle, optional GC-rooted Nix helpers, and CLI symlink
+    deps: [build]
+    cmds:
+      - |
+        set -euo pipefail
+        APP="{{.APP_BUNDLE}}"
+        STATE="{{.STATE_DIR}}"
+        mkdir -p "$STATE"
+        chmod 700 "$STATE"
+
+        # Register optional Nix GC root for yt-dlp outside GhostAudio.app so
+        # codesign stays clean and nix-collect-garbage never breaks fallback helpers.
+        if command -v nix >/dev/null 2>&1; then
+          nix build --out-link "$STATE/nix-helpers" .#helpers
+        fi
+
+        if [ -d "$APP" ]; then
+          rm -rf "${APP}.prev"
+          cp -R "$APP" "${APP}.prev"
+        fi
+        rm -rf "$APP"
+        mkdir -p "$APP/Contents/MacOS"
+        cp ./bin/ghostaudio "$APP/Contents/MacOS/ghostaudio"
+        cp ./packaging/Info.plist.tmpl "$APP/Contents/Info.plist"
+
+        if security find-identity -v -p codesigning | grep -q "{{.CODESIGN_IDENTITY}}"; then
+          codesign --force --deep --options runtime --sign "{{.CODESIGN_IDENTITY}}" "$APP"
+          codesign -d -r- "$APP" 2>&1 | grep -q 'identifier "io.github.wjkoh.ghostaudio" and certificate leaf'
+        else
+          echo "NOTE: '{{.CODESIGN_IDENTITY}}' not found in Keychain; skipping persistent TCC codesign." >&2
+        fi
+        mkdir -p "$HOME/.local/bin"
+        ln -sf "$APP/Contents/MacOS/ghostaudio" "$HOME/.local/bin/ghostaudio"
+
+  check:nix:
+    desc: Verify flake.nix and sandboxed Nix build stay in sync with go.mod
+    cmds:
+      - nix flake check --no-build
+      - nix build --no-link
+      - nix build --no-link .#helpers
+      - nix run . -- version
