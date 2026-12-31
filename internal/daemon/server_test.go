@@ -6,19 +6,21 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/wjkoh/ghostaudio/internal/api"
 	"github.com/wjkoh/ghostaudio/internal/config"
 )
 
-func TestControlHealthzAndLoopbackGuard(t *testing.T) {
+func TestControlHealthzVolumeGuardAndLoopbackGuard(t *testing.T) {
 	cfg := config.Default()
 	cfg.StateDir = t.TempDir()
 	srv, err := New(cfg, "0.1.0-test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer srv.Close()
 
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7440/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -31,8 +33,16 @@ func TestControlHealthzAndLoopbackGuard(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode healthz: %v", err)
 	}
-	if resp.Status != "ok" || resp.Version != "0.1.0-test" {
+	if resp.Status != "ok" || resp.Version != "0.1.0-test" || resp.Zones != 1 {
 		t.Fatalf("unexpected health response: %+v", resp)
+	}
+
+	// Volume cap enforcement via /api/v1/volume.
+	volReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7440/api/v1/volume", strings.NewReader(`{"zone_id":"mac-local","volume":95}`))
+	volRec := httptest.NewRecorder()
+	srv.ControlHandler().ServeHTTP(volRec, volReq)
+	if volRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/volume over cap = %d, want 403", volRec.Code)
 	}
 
 	// DNS rebinding Host must be rejected.
@@ -77,6 +87,7 @@ func TestMediaRangeStreamingHMACPersistenceAndExcludedRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer srv1.Close()
 
 	if _, err := srv1.RegisterStream("m-secret", secretFile); err == nil {
 		t.Fatalf("expected excluded path to be rejected")
@@ -92,6 +103,8 @@ func TestMediaRangeStreamingHMACPersistenceAndExcludedRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer srv2.Close()
+
 	token2, err := srv2.RegisterStream("m-1", audioFile)
 	if err != nil {
 		t.Fatalf("RegisterStream after restart: %v", err)
