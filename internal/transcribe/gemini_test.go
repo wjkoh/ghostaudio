@@ -2,6 +2,9 @@ package transcribe
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -141,5 +144,107 @@ func TestPlanChunksChapterAware(t *testing.T) {
 	}
 	if chunks[2].StartSec != 1700 || chunks[2].EndSec != 2000 {
 		t.Fatalf("unexpected chunk 2: %+v", chunks[2])
+	}
+}
+
+func writeTestWAV(t *testing.T, path string, durationSec float64) {
+	t.Helper()
+	const (
+		sr   = 16000
+		ch   = 1
+		bits = 16
+	)
+	frames := int(durationSec * sr)
+	dataBytes := frames * ch * (bits / 8)
+	buf := make([]byte, 44+dataBytes)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataBytes))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], ch)
+	binary.LittleEndian.PutUint32(buf[24:28], sr)
+	binary.LittleEndian.PutUint32(buf[28:32], sr*ch*(bits/8))
+	binary.LittleEndian.PutUint16(buf[32:34], ch*(bits/8))
+	binary.LittleEndian.PutUint16(buf[34:36], bits)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataBytes))
+	for i := 0; i < frames; i++ {
+		v := int16(math.Sin(2*math.Pi*440*float64(i)/sr) * 12000)
+		binary.LittleEndian.PutUint16(buf[44+i*2:44+i*2+2], uint16(v))
+	}
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGeminiClientRealTranscodeChunkingAndFallbacks(t *testing.T) {
+	var uploads, deletes atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload/v1beta/files"):
+			id := uploads.Add(1)
+			_, _ = fmt.Fprintf(w, `{"file":{"name":"files/chunk-%d","uri":"https://example.com/v1beta/files/chunk-%d","state":"ACTIVE"}}`, id, id)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/interactions":
+			_, _ = w.Write([]byte(`{"id":"ok","status":"completed","outputs":[{"type":"word_info","text":"chunk","start_offset":"0.1s","end_offset":"0.4s","speaker":"S1"}]}`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1beta/files/chunk-"):
+			deletes.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wavPath := filepath.Join(t.TempDir(), "long.wav")
+	writeTestWAV(t, wavPath, 1.4)
+
+	c := NewGeminiClient("test-key")
+	c.BaseURL = srv.URL
+	c.HTTP = srv.Client()
+	c.MaxChunkSec = 0.6
+	c.RetryBaseDelay = 5 * time.Millisecond
+	c.PollInterval = 5 * time.Millisecond
+
+	if c.Name() != DefaultGeminiModel {
+		t.Fatalf("Name() = %q, want %q", c.Name(), DefaultGeminiModel)
+	}
+
+	segs, err := c.TranscribeFile(context.Background(), wavPath, Options{})
+	if err != nil {
+		t.Fatalf("chunked TranscribeFile failed: %v", err)
+	}
+	if uploads.Load() != 3 || deletes.Load() != 3 || len(segs) != 3 {
+		t.Fatalf("expected 3 chunks uploaded/deleted/transcribed, got up=%d del=%d segs=%d", uploads.Load(), deletes.Load(), len(segs))
+	}
+	// Verify second chunk timestamps were shifted by +0.6s.
+	if math.Abs(segs[1].StartSec-0.7) > 0.01 {
+		t.Fatalf("expected chunk 1 start offset ~0.7s, got %.3f", segs[1].StartSec)
+	}
+
+	// Empty API key error.
+	if _, err := (&GeminiClient{}).TranscribeFile(context.Background(), wavPath, Options{}); err == nil {
+		t.Fatalf("expected error for empty API key")
+	}
+
+	// Fallback text extraction & MIME helper coverage.
+	fb := extractSegmentsFromInteraction(interactionResponse{OutputText: "Plain fallback transcript."}, 5.0)
+	if len(fb) != 1 || fb[0].Text != "Plain fallback transcript." || fb[0].EndSec != 5.0 {
+		t.Fatalf("unexpected fallback segments: %+v", fb)
+	}
+	if guessAudioMIME("a.mp3") != "audio/mpeg" || guessAudioMIME("a.flac") != "audio/flac" || guessAudioMIME("a.wav") != "audio/wav" || guessAudioMIME("a.m4b") != "audio/mp4" {
+		t.Fatalf("unexpected guessAudioMIME results")
+	}
+
+	// Speaker change splitting in groupWordsIntoSegments.
+	spkSegs := groupWordsIntoSegments([]wordAnnotation{
+		{Type: "word_info", Text: "Hello", StartOffset: "0.0s", EndOffset: "0.5s", Speaker: "spk:0"},
+		{Type: "word_info", Text: "World", StartOffset: "0.6s", EndOffset: "1.0s", Speaker: "spk:1"},
+	})
+	if len(spkSegs) != 2 || spkSegs[0].Speaker != "spk:0" || spkSegs[1].Speaker != "spk:1" {
+		t.Fatalf("expected speaker split, got %+v", spkSegs)
 	}
 }

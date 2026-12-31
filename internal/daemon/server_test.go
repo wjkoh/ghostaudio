@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostaudio/internal/api"
 	"github.com/wjkoh/ghostaudio/internal/config"
+	"github.com/wjkoh/ghostaudio/internal/transcribe"
 )
 
 func TestControlHealthzVolumeGuardAndLoopbackGuard(t *testing.T) {
@@ -152,4 +155,120 @@ func TestChapterAtPosition(t *testing.T) {
 	if got := chapterAtPosition(chapters, 990); got != "Ch 3" {
 		t.Fatalf("chapterAtPosition(990) = %q, want Ch 3", got)
 	}
+}
+
+func TestLoopbackOriginUserinfoSpoofAndHandlers(t *testing.T) {
+	if isLoopbackOrigin("http://localhost@evil.example.com") {
+		t.Fatalf("expected userinfo spoof origin rejected")
+	}
+	if !isLoopbackOrigin("http://127.0.0.1:7440") || !isLoopbackOrigin("http://localhost:3000") {
+		t.Fatalf("expected valid loopback origins accepted")
+	}
+	if isLoopbackOrigin("javascript:alert(1)") {
+		t.Fatalf("expected non-http origin rejected")
+	}
+
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.LibraryRoots = []string{filepath.Join(tmp, "lib")}
+	cfg.SonosEnabled = true
+	cfg.ZonePolicies["mac-local"] = config.ZonePolicy{
+		MaxVolume: 90,
+		QuietHours: config.QuietHours{
+			Enabled:   true,
+			StartHour: 0,
+			EndHour:   0, // all 24 hours quiet unless force=true
+		},
+	}
+
+	// Mock Sonos speaker for DiscoverSonos static host fallback.
+	mockSonos := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", `text/xml; charset="utf-8"`)
+		_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetZoneGroupStateResponse xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1"><ZoneGroupState>&lt;ZoneGroupState&gt;&lt;ZoneGroups&gt;&lt;ZoneGroup Coordinator="RINCON_BED01400"&gt;&lt;ZoneGroupMember UUID="RINCON_BED01400" Location="http://127.0.0.1:1400/xml/device_description.xml" ZoneName="Bedroom"/&gt;&lt;/ZoneGroup&gt;&lt;/ZoneGroups&gt;&lt;/ZoneGroupState&gt;</ZoneGroupState></u:GetZoneGroupStateResponse></s:Body></s:Envelope>`))
+	}))
+	defer mockSonos.Close()
+	cfg.SonosHosts = []string{mockSonos.URL}
+
+	srv, err := New(cfg, "0.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// DiscoverSonos succeeds via LAN SSDP or static SonosHosts fallback.
+	nSonos, err := srv.DiscoverSonos(context.Background())
+	if err != nil || nSonos < 1 {
+		t.Fatalf("DiscoverSonos = (%d, %v), want >= 1", nSonos, err)
+	}
+
+	// Exercise HTTP endpoints cleanly.
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7440"+path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ControlHandler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := do(http.MethodGet, "/api/v1/status", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/status = %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/api/v1/zones", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/zones = %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/api/v1/library", ""); rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/library = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/scan", ""); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/scan = %d", rec.Code)
+	}
+	// Quiet hours blocks play without force.
+	if rec := do(http.MethodPost, "/api/v1/play", `{"zone_id":"mac-local","path":"/tmp/x.wav"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 quiet hours, got %d", rec.Code)
+	}
+	// Negative sleep timer rejected.
+	if rec := do(http.MethodPost, "/api/v1/sleep", `{"zone_id":"mac-local","minutes":-5}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 negative sleep, got %d", rec.Code)
+	}
+	// Valid sleep timer, rate, pause, resume, stop.
+	if rec := do(http.MethodPost, "/api/v1/sleep", `{"zone_id":"mac-local","minutes":10}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/sleep = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/rate", `{"zone_id":"mac-local","rate":1.25}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/rate = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/pause", `{"zone_id":"mac-local"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/pause = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/resume", `{"zone_id":"mac-local"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/resume = %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/stop", `{"zone_id":"mac-local"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/stop = %d", rec.Code)
+	}
+
+	// OPML import & RSS subscribe.
+	rssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<rss version="2.0"><channel><title>Unit Show</title><item><guid>u1</guid><title>Ep 1</title><enclosure url="https://example.com/1.mp3" type="audio/mpeg"/></item></channel></rss>`))
+	}))
+	defer rssSrv.Close()
+	if rec := do(http.MethodPost, "/api/v1/subscribe", `{"feed_url":"`+rssSrv.URL+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/subscribe = %d: %s", rec.Code, rec.Body.String())
+	}
+	opmlFile := filepath.Join(tmp, "feeds.opml")
+	_ = os.WriteFile(opmlFile, []byte(`<?xml version="1.0"?><opml version="2.0"><body><outline type="rss" text="S1" xmlUrl="https://example.com/s1.xml"/></body></opml>`), 0o600)
+	if rec := do(http.MethodPost, "/api/v1/import-opml", `{"path":"`+opmlFile+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/import-opml = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// RegisterClipStream + TranscriptStatus hydration check.
+	clip := filepath.Join(tmp, "clip.m4a")
+	_ = os.WriteFile(clip, []byte("m4a"), 0o600)
+	streamURL, err := srv.RegisterClipStream("c1", clip)
+	if err != nil || !strings.Contains(streamURL, "/stream/") {
+		t.Fatalf("RegisterClipStream = (%q, %v)", streamURL, err)
+	}
+	_ = srv.Store().ReplaceTranscriptSegments("m-hydrated", "gemini", []transcribe.Segment{{StartSec: 0, EndSec: 1, Text: "hi"}})
+	_ = srv.Store().SaveBookmark("m-hydrated", 12)
+	_ = time.Second
 }

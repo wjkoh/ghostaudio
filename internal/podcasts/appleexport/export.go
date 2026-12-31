@@ -347,9 +347,9 @@ func readShows(db *sql.DB, cols map[string]bool, counts map[int64][2]int) ([]Sho
 		colOrNull(cols, "ZSTOREID"),
 		colOrNull(cols, "ZSUBSCRIBED"),
 		colOrNull(cols, "ZISHIDDEN"),
-		colOrNull(cols, "ZADDEDDATE"),
-		colOrNull(cols, "ZUPDATEDDATE"),
-		colOrNull(cols, "ZLASTDATEPLAYED"),
+		castRealOrNull(cols, "ZADDEDDATE"),
+		castRealOrNull(cols, "ZUPDATEDDATE"),
+		castRealOrNull(cols, "ZLASTDATEPLAYED"),
 	}
 	order := "Z_PK"
 	if cols["ZTITLE"] {
@@ -366,7 +366,7 @@ func readShows(db *sql.DB, cols map[string]bool, counts map[int64][2]int) ([]Sho
 	for rows.Next() {
 		var pk, storeID, subscribed, hidden sql.NullInt64
 		var title, author, feedURL, webpageURL, category sql.NullString
-		var addedDate, updatedDate, lastPlayed sql.NullFloat64
+		var addedDate, updatedDate, lastPlayed any
 		if err := rows.Scan(&pk, &title, &author, &feedURL, &webpageURL, &category,
 			&storeID, &subscribed, &hidden, &addedDate, &updatedDate, &lastPlayed); err != nil {
 			return nil, err
@@ -382,9 +382,9 @@ func readShows(db *sql.DB, cols map[string]bool, counts map[int64][2]int) ([]Sho
 			StoreID:        storeID.Int64,
 			EpisodesTotal:  c[0],
 			EpisodesPlayed: c[1],
-			AddedAt:        formatAppleTimestamp(addedDate),
-			UpdatedAt:      formatAppleTimestamp(updatedDate),
-			LastPlayedAt:   formatAppleTimestamp(lastPlayed),
+			AddedAt:        formatAppleTimestampAny(addedDate),
+			UpdatedAt:      formatAppleTimestampAny(updatedDate),
+			LastPlayedAt:   formatAppleTimestampAny(lastPlayed),
 		}
 		if subscribed.Valid {
 			v := subscribed.Int64
@@ -405,12 +405,12 @@ func readEpisodes(db *sql.DB, cols map[string]bool, showByPK map[int64]Show, lim
 		colOrNull(cols, "ZGUID"),
 		colOrNull(cols, "ZTITLE"),
 		colOrNull(cols, "ZCLEANEDTITLE"),
-		colOrNull(cols, "ZPLAYHEAD"),
-		colOrNull(cols, "ZDURATION"),
+		castRealOrNull(cols, "ZPLAYHEAD"),
+		castRealOrNull(cols, "ZDURATION"),
 		colOrNull(cols, "ZPLAYSTATE"),
 		colOrNull(cols, "ZPLAYCOUNT"),
-		colOrNull(cols, "ZLASTDATEPLAYED"),
-		colOrNull(cols, "ZPUBDATE"),
+		castRealOrNull(cols, "ZLASTDATEPLAYED"),
+		castRealOrNull(cols, "ZPUBDATE"),
 		firstColOrNull(cols, "ZENCLOSUREURL", "ZASSETURL", "ZWEBPAGEURL"),
 	}
 	var conds []string
@@ -440,7 +440,8 @@ func readEpisodes(db *sql.DB, cols map[string]bool, showByPK map[int64]Show, lim
 	for rows.Next() {
 		var podcastPK, playState, playCount sql.NullInt64
 		var guid, title, cleanedTitle, audioURL sql.NullString
-		var playhead, duration, lastPlayed, pubDate sql.NullFloat64
+		var playhead, duration sql.NullFloat64
+		var lastPlayed, pubDate any
 		if err := rows.Scan(&podcastPK, &guid, &title, &cleanedTitle, &playhead, &duration,
 			&playState, &playCount, &lastPlayed, &pubDate, &audioURL); err != nil {
 			return nil, err
@@ -458,9 +459,9 @@ func readEpisodes(db *sql.DB, cols map[string]bool, showByPK map[int64]Show, lim
 			PlayheadSec:    playhead.Float64,
 			DurationSec:    duration.Float64,
 			PlayCount:      int(playCount.Int64),
-			LastPlayedAt:   formatAppleTimestamp(lastPlayed),
-			LastPlayedUnix: appleTimestampUnix(lastPlayed),
-			PublishedAt:    formatAppleTimestamp(pubDate),
+			LastPlayedAt:   formatAppleTimestampAny(lastPlayed),
+			LastPlayedUnix: appleTimestampUnixAny(lastPlayed),
+			PublishedAt:    formatAppleTimestampAny(pubDate),
 			AudioURL:       strings.TrimSpace(audioURL.String),
 		}
 		if playState.Valid {
@@ -560,6 +561,13 @@ func colOrNull(cols map[string]bool, name string) string {
 	return "NULL"
 }
 
+func castRealOrNull(cols map[string]bool, name string) string {
+	if cols[name] {
+		return fmt.Sprintf("CAST(%s AS REAL)", name)
+	}
+	return "NULL"
+}
+
 func firstColOrNull(cols map[string]bool, candidates ...string) string {
 	for _, c := range candidates {
 		if cols[c] {
@@ -569,15 +577,33 @@ func firstColOrNull(cols map[string]bool, candidates ...string) string {
 	return "NULL"
 }
 
-func appleTimestampUnix(v sql.NullFloat64) int64 {
-	if !v.Valid || v.Float64 == 0 {
+func appleTimestampUnixAny(v any) int64 {
+	switch val := v.(type) {
+	case nil:
+		return 0
+	case float64:
+		if val == 0 {
+			return 0
+		}
+		return int64(val) + appleCoreDataEpochUnix
+	case int64:
+		if val == 0 {
+			return 0
+		}
+		return val + appleCoreDataEpochUnix
+	case time.Time:
+		// go-sqlite3 parses TIMESTAMP columns assuming Unix epoch (1970); shift to Apple Core Data epoch (2001).
+		if val.IsZero() {
+			return 0
+		}
+		return val.Unix() + appleCoreDataEpochUnix
+	default:
 		return 0
 	}
-	return int64(v.Float64) + appleCoreDataEpochUnix
 }
 
-func formatAppleTimestamp(v sql.NullFloat64) string {
-	u := appleTimestampUnix(v)
+func formatAppleTimestampAny(v any) string {
+	u := appleTimestampUnixAny(v)
 	if u == 0 {
 		return ""
 	}

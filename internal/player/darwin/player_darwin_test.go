@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 // writeSyntheticWAV generates a clean 16-bit stereo 48 kHz sine-wave WAV fixture
@@ -222,5 +223,33 @@ func TestDarwinPlayerStateLifecycle(t *testing.T) {
 	}
 	if st.State != "STOPPED" || st.Volume != 55 || math.Abs(st.Rate-1.5) > 0.01 {
 		t.Fatalf("unexpected player status: %+v", st)
+	}
+	if err := p.Pause(t.Context()); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if err := p.Resume(t.Context()); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if err := p.SetSleepTimer(t.Context(), 5*time.Minute); err != nil {
+		t.Fatalf("SetSleepTimer: %v", err)
+	}
+	st2, err := p.Status(t.Context())
+	if err != nil || st2.SleepTimerRemaining == "" {
+		t.Fatalf("expected SleepTimerRemaining populated, got %+v (err=%v)", st2, err)
+	}
+	if err := p.SetSleepTimer(t.Context(), 0); err != nil {
+		t.Fatalf("cancel sleep timer: %v", err)
+	}
+	if err := p.Stop(t.Context()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := SliceClip("in.wav", "out.wav", 5.0, 2.0); err == nil {
+		t.Fatalf("expected error for inverted range")
+	}
+	if err := SliceClip("in.wav", "out.ogg", 0.0, 1.0); err == nil {
+		t.Fatalf("expected error for unsupported extension")
+	}
+	if chs := ReadChapters("/nonexistent.m4b"); len(chs) != 0 {
+		t.Fatalf("expected 0 chapters for missing file, got %d", len(chs))
 	}
 }

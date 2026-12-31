@@ -134,7 +134,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "+", "=":
 			if len(m.zones) > 0 {
 				z := m.zones[m.selected]
-				return m, m.postCmd("/api/v1/volume", map[string]any{"zone_id": z.ZoneID, "volume": z.Volume + 5})
+				vol := z.Volume + 5
+				if vol > 100 {
+					vol = 100
+				}
+				return m, m.postCmd("/api/v1/volume", map[string]any{"zone_id": z.ZoneID, "volume": vol})
 			}
 		case "-":
 			if len(m.zones) > 0 {

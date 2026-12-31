@@ -682,6 +682,9 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		playURI = fmt.Sprintf("http://%s:%s/stream/%s/%s", lanIP, port, token, url.PathEscape(filepath.Base(targetPath)))
 	}
 
+	if req.StartSec < 0 {
+		req.StartSec = 0
+	}
 	if err := p.Play(r.Context(), playURI, title, req.StartSec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -798,6 +801,10 @@ func (s *Server) handleSleep(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
+	if req.Minutes < 0 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("minutes must be >= 0"))
+		return
+	}
 	if err := p.SetSleepTimer(r.Context(), time.Duration(req.Minutes)*time.Minute); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -842,16 +849,15 @@ func isLoopbackHost(hostport string) bool {
 }
 
 func isLoopbackOrigin(origin string) bool {
-	for _, prefix := range []string{"http://", "https://"} {
-		if strings.HasPrefix(strings.ToLower(origin), prefix) {
-			rest := origin[len(prefix):]
-			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
-				rest = rest[:idx]
-			}
-			return isLoopbackHost(rest)
-		}
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil {
+		return false
 	}
-	return false
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return isLoopbackHost(u.Host)
 }
 
 // MediaHandler serves strictly tokenized read-only HTTP byte-range audio streams

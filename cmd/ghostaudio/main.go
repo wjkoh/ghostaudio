@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -153,7 +155,7 @@ func runService(args []string) error {
   <string>%s/Library/Logs/ghostaudio.error.log</string>
 </dict>
 </plist>
-`, exePath, config.DefaultConfigPath(), home, home)
+`, xmlEscape(exePath), xmlEscape(config.DefaultConfigPath()), xmlEscape(home), xmlEscape(home))
 		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return err
 		}
@@ -181,16 +183,15 @@ func runTUI(args []string) error {
 }
 
 func runServe(args []string) error {
-	var cfgPath string
-	var libraryRoot string
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.StringVar(&cfgPath, "config", config.DefaultConfigPath(), "path to config.yaml")
-
-	// Pre-parse --config if supplied, then load defaults + YAML before applying CLI overrides.
-	cfg, err := config.LoadOrDefault(config.DefaultConfigPath())
+	cfgPath := extractConfigFlag(args, config.DefaultConfigPath())
+	cfg, err := config.LoadOrDefault(cfgPath)
 	if err != nil {
 		return err
 	}
+
+	var libraryRoot string
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.StringVar(&cfgPath, "config", cfgPath, "path to config.yaml")
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "loopback control and MCP listen address")
 	fs.StringVar(&cfg.MediaAddr, "media-addr", cfg.MediaAddr, "LAN read-only media streamer listen address (only bound when --sonos=true)")
 	fs.BoolVar(&cfg.SonosEnabled, "sonos", cfg.SonosEnabled, "enable Sonos S2 LAN discovery and tokenized HTTP media streamer")
@@ -199,15 +200,6 @@ func runServe(args []string) error {
 	fs.StringVar(&cfg.GeminiKeyFile, "gemini-key-file", cfg.GeminiKeyFile, "optional path to Gemini API key file (GEMINI_API_KEY takes precedence)")
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if cfgPath != "" && cfgPath != config.DefaultConfigPath() {
-		loaded, err := config.LoadOrDefault(cfgPath)
-		if err != nil {
-			return err
-		}
-		cfg = loaded
-		// Re-apply explicit CLI flags over loaded YAML.
-		_ = fs.Parse(args)
 	}
 	if libraryRoot != "" {
 		cfg.LibraryRoots = []string{libraryRoot}
@@ -681,6 +673,28 @@ func runDoctor(args []string) error {
 	}
 
 	return nil
+}
+
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+func extractConfigFlag(args []string, fallback string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--config" || a == "-config" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+		} else if strings.HasPrefix(a, "--config=") {
+			return strings.TrimPrefix(a, "--config=")
+		} else if strings.HasPrefix(a, "-config=") {
+			return strings.TrimPrefix(a, "-config=")
+		}
+	}
+	return fallback
 }
 
 func printUsage() {

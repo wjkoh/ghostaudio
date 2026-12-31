@@ -56,6 +56,7 @@ int ga_export_clip_m4a(const char *in_path, const char *out_path, double start_s
     @autoreleasepool {
         NSString *inStr = [NSString stringWithUTF8String:in_path];
         NSString *outStr = [NSString stringWithUTF8String:out_path];
+        if (!inStr || !outStr) return -1;
         NSURL *inURL = [NSURL fileURLWithPath:inStr];
         NSURL *outURL = [NSURL fileURLWithPath:outStr];
 

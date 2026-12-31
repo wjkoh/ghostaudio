@@ -4,10 +4,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/wjkoh/ghostaudio/internal/api"
 	"github.com/wjkoh/ghostaudio/internal/transcribe"
 )
 
-func TestBilingualFTS5EnglishAndKoreanAgglutinativeSearch(t *testing.T) {
+func TestBilingualFTS5EnglishKoreanAndLikeFallback(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
 	st, err := Open(dbPath)
 	if err != nil {
@@ -15,13 +16,43 @@ func TestBilingualFTS5EnglishAndKoreanAgglutinativeSearch(t *testing.T) {
 	}
 	defer st.Close()
 
+	// UpsertMedia with chapters + verify TranscriptStatuses hydration.
+	item := api.MediaItem{
+		ID:               "media-1",
+		SourceType:       "audiobook",
+		Path:             "/audio/heart-sutra.m4b",
+		Title:            "Heart Sutra",
+		Codec:            "aac",
+		SampleRateHz:     44100,
+		Channels:         2,
+		DurationSec:      3600,
+		SonosCompatible:  true,
+		TranscriptStatus: "none",
+		Chapters: []api.Chapter{
+			{Index: 1, Title: "Chapter 1", StartSec: 0, EndSec: 150},
+			{Index: 2, Title: "Chapter 2", StartSec: 150, EndSec: 700},
+		},
+	}
+	if err := st.UpsertMedia(item); err != nil {
+		t.Fatalf("UpsertMedia: %v", err)
+	}
+
 	segs := []transcribe.Segment{
 		{StartSec: 10.0, EndSec: 18.5, Speaker: "Host", Text: "Today we discuss scaling laws and distributed inference on Apple Silicon."},
 		{StartSec: 45.0, EndSec: 54.0, Speaker: "Narrator", Text: "심야낭독회에서 붓다의 가르침을 차분하게 읽어드립니다."},
-		{StartSec: 120.0, EndSec: 132.0, Speaker: "Guest", Text: "Memory bandwidth dominates decode latency for local models."},
+		{StartSec: 120.0, EndSec: 132.0, Speaker: "Guest", Text: "Memory bandwidth dominates decode latency for local models. 心"},
 	}
 	if err := st.ReplaceTranscriptSegments("media-1", "gemini", segs); err != nil {
 		t.Fatalf("ReplaceTranscriptSegments: %v", err)
+	}
+
+	// Re-upserting media item must preserve transcript_status='gemini'.
+	if err := st.UpsertMedia(item); err != nil {
+		t.Fatalf("UpsertMedia update: %v", err)
+	}
+	statuses, err := st.TranscriptStatuses()
+	if err != nil || statuses["media-1"] != "gemini" {
+		t.Fatalf("TranscriptStatuses = (%+v, %v), want media-1=gemini", statuses, err)
 	}
 
 	// English unicode61 word match with FTS5 operators stripped safely.
@@ -42,10 +73,15 @@ func TestBilingualFTS5EnglishAndKoreanAgglutinativeSearch(t *testing.T) {
 		t.Fatalf("Mid-word Korean trigram search = (%+v, %v), want 1 hit at 45.0s", koMid, err)
 	}
 
-	// Korean 2-char stem ("붓다" inside "붓다의") via prefix-wildcard FTS5.
-	koTwo, err := st.SearchTranscripts("붓다", "media-1", 10)
-	if err != nil || len(koTwo) != 1 || koTwo[0].StartSec != 45.0 {
-		t.Fatalf("Korean 2-char search = (%+v, %v), want 1 hit at 45.0s", koTwo, err)
+	// Single-char mid-word LIKE safety net ("낭" inside "심야낭독회에서" -> neither prefix nor 3-char trigram matches).
+	likeHits, err := st.SearchTranscripts("낭", "media-1", 10)
+	if err != nil || len(likeHits) != 1 || likeHits[0].StartSec != 45.0 {
+		t.Fatalf("LIKE safety net search = (%+v, %v), want 1 hit at 45.0s", likeHits, err)
+	}
+
+	// Empty query returns nil cleanly.
+	if empty, err := st.SearchTranscripts("   ", "", 10); err != nil || len(empty) != 0 {
+		t.Fatalf("expected empty query to return 0 hits, got (%+v, %v)", empty, err)
 	}
 
 	// Narrow context window around 50s (±15s) returns only the 45-54s segment.
@@ -62,6 +98,9 @@ func TestBookmarksSubscriptionsEpisodesUsageAndInbox(t *testing.T) {
 	}
 	defer st.Close()
 
+	if _, ok, err := st.GetBookmark("missing"); err != nil || ok {
+		t.Fatalf("expected missing bookmark ok=false, got (%v, %v)", ok, err)
+	}
 	if err := st.SaveBookmark("m1", 312.5); err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +128,9 @@ func TestBookmarksSubscriptionsEpisodesUsageAndInbox(t *testing.T) {
 		t.Fatalf("RecentEpisodes = (%+v, %v), want ep-2 first", recent, err)
 	}
 
+	if mins, err := st.DailyTranscribedMinutes("2099-01-01"); err != nil || mins != 0 {
+		t.Fatalf("missing day usage = (%v, %v), want 0", mins, err)
+	}
 	if err := st.RecordTranscribedMinutes("2026-12-30", 42.5); err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +147,10 @@ func TestBookmarksSubscriptionsEpisodesUsageAndInbox(t *testing.T) {
 	}
 	inbox, err := st.ListInboxRequests("pending")
 	if err != nil || len(inbox) != 1 || inbox[0].Title != "New Show" {
-		t.Fatalf("ListInboxRequests = (%+v, %v)", inbox, err)
+		t.Fatalf("ListInboxRequests(pending) = (%+v, %v)", inbox, err)
+	}
+	allInbox, err := st.ListInboxRequests("")
+	if err != nil || len(allInbox) != 1 {
+		t.Fatalf("ListInboxRequests(all) = (%+v, %v)", allInbox, err)
 	}
 }

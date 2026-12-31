@@ -39,6 +39,7 @@ struct ga_engine {
     _Atomic int stop_requested;
     _Atomic int eof_reached;
     _Atomic int seek_requested;
+    _Atomic int flush_pending;
     _Atomic int64_t seek_target_frame;
     _Atomic int64_t played_frames;
     _Atomic float volume;
@@ -383,6 +384,15 @@ static OSStatus render_callback(
     float *left = (float *)ioData->mBuffers[0].mData;
     float *right = (ioData->mNumberBuffers > 1) ? (float *)ioData->mBuffers[1].mData : NULL;
 
+    // Consumer-owned ring buffer flush on seek (strict lock-free SPSC ownership).
+    if (atomic_load_explicit(&eng->flush_pending, memory_order_acquire)) {
+        ga_rb_clear(&eng->rb);
+        atomic_store_explicit(&eng->flush_pending, 0, memory_order_release);
+        memset(left, 0, inNumberFrames * sizeof(float));
+        if (right) memset(right, 0, inNumberFrames * sizeof(float));
+        return noErr;
+    }
+
     if (st != GA_STATE_PLAYING) {
         memset(left, 0, inNumberFrames * sizeof(float));
         if (right) memset(right, 0, inNumberFrames * sizeof(float));
@@ -423,15 +433,23 @@ static void *decoder_loop(void *arg) {
     while (!atomic_load_explicit(&eng->stop_requested, memory_order_acquire)) {
         if (atomic_exchange_explicit(&eng->seek_requested, 0, memory_order_acq_rel)) {
             int64_t targetSrcFrame = atomic_load_explicit(&eng->seek_target_frame, memory_order_acquire);
+            // Hand ring-buffer flush to the consumer thread to preserve strict SPSC invariants.
+            atomic_store_explicit(&eng->flush_pending, 1, memory_order_release);
+            for (int wait = 0; wait < 25 && atomic_load_explicit(&eng->flush_pending, memory_order_acquire); wait++) {
+                if (atomic_load_explicit(&eng->stop_requested, memory_order_acquire)) {
+                    break;
+                }
+                usleep(2000);
+            }
             pthread_mutex_lock(&eng->mu);
             if (eng->ext_file) {
                 ExtAudioFileSeek(eng->ext_file, (SInt64)targetSrcFrame);
             }
+            double sr = eng->file_sample_rate;
             pthread_mutex_unlock(&eng->mu);
-            ga_rb_clear(&eng->rb);
             atomic_store_explicit(&eng->eof_reached, 0, memory_order_release);
-            if (eng->file_sample_rate > 0) {
-                int64_t outFrame = (int64_t)(((double)targetSrcFrame / eng->file_sample_rate) * GA_OUTPUT_RATE);
+            if (sr > 0) {
+                int64_t outFrame = (int64_t)(((double)targetSrcFrame / sr) * GA_OUTPUT_RATE);
                 atomic_store_explicit(&eng->played_frames, outFrame, memory_order_release);
             }
         }
@@ -498,9 +516,17 @@ static int ensure_audio_units(ga_engine *eng) {
         0, 0
     };
     AudioComponent pitchComp = AudioComponentFindNext(NULL, &pitchDesc);
-    if (!pitchComp) return -1;
+    if (!pitchComp) {
+        AudioComponentInstanceDispose(eng->output_unit);
+        eng->output_unit = NULL;
+        return -1;
+    }
     err = AudioComponentInstanceNew(pitchComp, &eng->pitch_unit);
-    if (err != noErr) return (int)err;
+    if (err != noErr) {
+        AudioComponentInstanceDispose(eng->output_unit);
+        eng->output_unit = NULL;
+        return (int)err;
+    }
 
     AudioStreamBasicDescription auFmt;
     memset(&auFmt, 0, sizeof(auFmt));
@@ -521,19 +547,48 @@ static int ensure_audio_units(ga_engine *eng) {
     cb.inputProc = render_callback;
     cb.inputProcRefCon = eng;
     err = AudioUnitSetProperty(eng->pitch_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
-    if (err != noErr) return (int)err;
+    if (err != noErr) {
+        AudioComponentInstanceDispose(eng->pitch_unit);
+        AudioComponentInstanceDispose(eng->output_unit);
+        eng->pitch_unit = NULL;
+        eng->output_unit = NULL;
+        return (int)err;
+    }
 
     AudioUnitConnection conn;
     conn.sourceAudioUnit = eng->pitch_unit;
     conn.sourceOutputNumber = 0;
     conn.destInputNumber = 0;
     err = AudioUnitSetProperty(eng->output_unit, kAudioUnitProperty_MakeConnection, kAudioUnitScope_Input, 0, &conn, sizeof(conn));
-    if (err != noErr) return (int)err;
+    if (err != noErr) {
+        AudioComponentInstanceDispose(eng->pitch_unit);
+        AudioComponentInstanceDispose(eng->output_unit);
+        eng->pitch_unit = NULL;
+        eng->output_unit = NULL;
+        return (int)err;
+    }
 
     err = AudioUnitInitialize(eng->pitch_unit);
-    if (err != noErr) return (int)err;
+    if (err != noErr) {
+        AudioComponentInstanceDispose(eng->pitch_unit);
+        AudioComponentInstanceDispose(eng->output_unit);
+        eng->pitch_unit = NULL;
+        eng->output_unit = NULL;
+        return (int)err;
+    }
     err = AudioUnitInitialize(eng->output_unit);
-    if (err != noErr) return (int)err;
+    if (err != noErr) {
+        AudioUnitUninitialize(eng->pitch_unit);
+        AudioComponentInstanceDispose(eng->pitch_unit);
+        AudioComponentInstanceDispose(eng->output_unit);
+        eng->pitch_unit = NULL;
+        eng->output_unit = NULL;
+        return (int)err;
+    }
+
+    // Apply any playback rate configured prior to AudioUnit initialization.
+    float initialRate = atomic_load_explicit(&eng->rate, memory_order_relaxed);
+    AudioUnitSetParameter(eng->pitch_unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, initialRate, 0);
 
     eng->au_initialized = 1;
     return 0;
@@ -644,6 +699,7 @@ int ga_engine_play(ga_engine *eng, const char *path, double start_sec) {
     atomic_store(&eng->stop_requested, 0);
     atomic_store(&eng->eof_reached, 0);
     atomic_store(&eng->seek_requested, 0);
+    atomic_store(&eng->flush_pending, 0);
     atomic_store(&eng->played_frames, (int64_t)(start_sec * GA_OUTPUT_RATE));
     atomic_store(&eng->state, GA_STATE_PLAYING);
 

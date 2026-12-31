@@ -27,7 +27,23 @@ type fakeProvider struct {
 func (f *fakeProvider) Catalog() *library.Catalog { return f.cat }
 func (f *fakeProvider) Store() *store.Store       { return f.st }
 func (f *fakeProvider) ZoneStatuses(_ context.Context) []api.ZoneStatus {
-	return []api.ZoneStatus{{ZoneID: "mac-local", Name: "Mac Local Speaker", Kind: "darwin", State: "STOPPED", Volume: 70, Rate: 1.0}}
+	var mid string
+	if items := f.cat.List(); len(items) > 0 {
+		mid = items[0].ID
+	}
+	return []api.ZoneStatus{{
+		ZoneID:      "bedroom",
+		Name:        "Bedroom",
+		Kind:        "sonos",
+		State:       "PLAYING",
+		MediaID:     mid,
+		Title:       "Ambient Test",
+		Chapter:     "Chapter 1",
+		PositionSec: 1.5,
+		DurationSec: 4.0,
+		Volume:      20,
+		Rate:        1.0,
+	}}
 }
 func (f *fakeProvider) ClipsDir() string { return f.clipsDir }
 func (f *fakeProvider) RegisterClipStream(clipID, _ string) (string, error) {
@@ -162,5 +178,38 @@ func TestStreamableHTTPMCPFullReadOnlySurfaceAndTranscriptClip(t *testing.T) {
 	})
 	if err == nil && !overRes.IsError {
 		t.Fatalf("expected inline clip > 60s to fail cap check")
+	}
+
+	// Exercise remaining read-only MCP tools end to end.
+	_ = st.SaveBookmark(mediaID, 1.2)
+	_ = st.UpsertEpisode(store.Episode{GUID: "ep-mcp-1", ShowTitle: "Pod", Title: "Ep 1", PlayheadSec: 50, LastPlayedAt: 1700000000, Source: "apple-export"})
+
+	for _, call := range []mcp.CallToolParams{
+		{Name: "get_status", Arguments: map[string]any{}},
+		{Name: "list_zones", Arguments: map[string]any{}},
+		{Name: "search_library", Arguments: map[string]any{"query": "ambient"}},
+		{Name: "get_media_details", Arguments: map[string]any{"media_id": mediaID}},
+		{Name: "get_recent_podcasts", Arguments: map[string]any{"limit": 5}},
+		{Name: "search_transcripts", Arguments: map[string]any{"query": "ring buffers"}},
+		{Name: "get_transcript_context", Arguments: map[string]any{"zone_id": "bedroom", "window_sec": 10}},
+		{Name: "extract_clip", Arguments: map[string]any{"media_id": mediaID, "start_sec": 0.5, "end_sec": 1.5, "format": "wav", "include_inline": true}},
+	} {
+		res, err := session.CallTool(ctx, &call)
+		if err != nil || res.IsError {
+			t.Fatalf("MCP tool %s failed: res=%+v err=%v", call.Name, res, err)
+		}
+	}
+
+	// Error cases: invalid clip range, unsupported format, missing media_id, no transcript match.
+	for _, bad := range []mcp.CallToolParams{
+		{Name: "get_media_details", Arguments: map[string]any{"media_id": "missing"}},
+		{Name: "extract_clip", Arguments: map[string]any{"media_id": mediaID, "start_sec": 3.0, "end_sec": 1.0}},
+		{Name: "extract_clip", Arguments: map[string]any{"media_id": mediaID, "start_sec": 0.0, "end_sec": 1.0, "format": "ogg"}},
+		{Name: "extract_clip_by_transcript", Arguments: map[string]any{"query": "nonexistentphrase"}},
+	} {
+		res, err := session.CallTool(ctx, &bad)
+		if err == nil && !res.IsError {
+			t.Fatalf("expected MCP tool %s error for args %+v", bad.Name, bad.Arguments)
+		}
 	}
 }

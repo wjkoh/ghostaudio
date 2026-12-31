@@ -89,10 +89,22 @@ func Fetch(ctx context.Context, cfg config.Config, videoURL, destDir string) (Fe
 	}
 
 	// Load best available Tier 1 subtitle sidecar (.json3 preferred, then .vtt).
-	matches, _ := filepath.Glob(stem + ".*")
-	for _, m := range matches {
-		lower := strings.ToLower(m)
-		if strings.HasSuffix(lower, ".json3") {
+	// Use ReadDir prefix matching instead of filepath.Glob because YouTube filenames
+	// contain literal square brackets like "[videoID]" which Glob treats as character classes.
+	var sidecars []string
+	baseStem := filepath.Base(stem)
+	if entries, err := os.ReadDir(filepath.Dir(audioPath)); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			if strings.HasPrefix(ent.Name(), baseStem+".") {
+				sidecars = append(sidecars, filepath.Join(filepath.Dir(audioPath), ent.Name()))
+			}
+		}
+	}
+	for _, m := range sidecars {
+		if strings.HasSuffix(strings.ToLower(m), ".json3") {
 			if raw, err := os.ReadFile(m); err == nil {
 				if segs, err := ParseJSON3(raw); err == nil && len(segs) > 0 {
 					res.Segments = segs
@@ -102,7 +114,7 @@ func Fetch(ctx context.Context, cfg config.Config, videoURL, destDir string) (Fe
 		}
 	}
 	if len(res.Segments) == 0 {
-		for _, m := range matches {
+		for _, m := range sidecars {
 			if strings.HasSuffix(strings.ToLower(m), ".vtt") {
 				if raw, err := os.ReadFile(m); err == nil {
 					if segs := rss.ParseVTTOrSRT(string(raw)); len(segs) > 0 {

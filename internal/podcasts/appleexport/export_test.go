@@ -35,7 +35,8 @@ func TestReadExportWriteAndImportSchemaResilient(t *testing.T) {
 			ZSTOREID INTEGER,
 			ZSUBSCRIBED INTEGER,
 			ZISHIDDEN INTEGER,
-			ZUPDATEDDATE REAL
+			ZUPDATEDDATE TIMESTAMP,
+			ZLASTDATEPLAYED TIMESTAMP
 		);
 		CREATE TABLE ZMTEPISODE (
 			Z_PK INTEGER PRIMARY KEY,
@@ -45,25 +46,35 @@ func TestReadExportWriteAndImportSchemaResilient(t *testing.T) {
 			ZPLAYHEAD REAL,
 			ZDURATION REAL,
 			ZPLAYSTATE INTEGER,
-			ZLASTDATEPLAYED REAL,
-			ZPUBDATE REAL,
+			ZLASTDATEPLAYED TIMESTAMP,
+			ZPUBDATE TIMESTAMP,
 			ZASSETURL TEXT
 		);
-		INSERT INTO ZMTPODCAST VALUES (1, 'Acquired', 'Ben & David', 'https://feeds.transistor.fm/acquired', 'https://www.acquired.fm', 'Business', 1050462261, 1, 0, 788918400);
-		INSERT INTO ZMTPODCAST VALUES (2, 'Archived Show', 'Old Host', 'https://example.com/old.xml', '', 'Tech', 999, 0, 1, 700000000);
+		CREATE TABLE ZMTPLAYLIST (
+			Z_PK INTEGER PRIMARY KEY,
+			ZTITLE TEXT,
+			ZISHIDDEN INTEGER
+		);
+		INSERT INTO ZMTPODCAST VALUES (1, 'Acquired', 'Ben & David', 'https://feeds.transistor.fm/acquired', 'https://www.acquired.fm', 'Business', 1050462261, 1, 0, 788918400, 788918400);
+		INSERT INTO ZMTPODCAST VALUES (2, 'Archived Show', 'Old Host', 'https://example.com/old.xml', '', 'Tech', 999, 0, 1, 700000000, NULL);
 		INSERT INTO ZMTEPISODE VALUES (10, 1, 'guid-acq-1', 'TSMC', 1845.5, 14400, 1, 788918400, 788832000, 'https://example.com/tsmc.mp3');
+		INSERT INTO ZMTPLAYLIST VALUES (1, 'Morning Queue', 0);
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
 
+	if p := DefaultDBPath(); p == "" {
+		t.Fatalf("expected non-empty DefaultDBPath")
+	}
+
 	exp, err := Read(dbPath, 50)
 	if err != nil {
 		t.Fatalf("Read failed: %v", err)
 	}
-	if len(exp.Shows) != 2 {
-		t.Fatalf("expected 2 shows, got %d", len(exp.Shows))
+	if len(exp.Shows) != 2 || len(exp.Stations) != 1 || exp.Stations[0].Title != "Morning Queue" {
+		t.Fatalf("unexpected shows/stations: shows=%d stations=%+v", len(exp.Shows), exp.Stations)
 	}
 	if len(exp.RecentEpisodes) != 1 || exp.RecentEpisodes[0].AudioURL != "https://example.com/tsmc.mp3" {
 		t.Fatalf("unexpected episodes: %+v", exp.RecentEpisodes)
@@ -87,6 +98,10 @@ func TestReadExportWriteAndImportSchemaResilient(t *testing.T) {
 		t.Fatalf("unexpected OPML feeds: %+v", feeds)
 	}
 
+	if _, _, err := exp.ImportIntoStore(nil); err == nil {
+		t.Fatalf("expected error for nil store")
+	}
+
 	st, err := store.Open(filepath.Join(dir, "state.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -107,5 +122,24 @@ func TestReadExportWriteAndImportSchemaResilient(t *testing.T) {
 	recent, err := st.RecentEpisodes(10)
 	if err != nil || len(recent) != 1 || recent[0].PlayheadSec != 1845.5 {
 		t.Fatalf("unexpected stored recent episodes: %+v (err=%v)", recent, err)
+	}
+
+	// Error cases: missing file and database without ZMTPODCAST.
+	if _, err := Read(filepath.Join(dir, "missing.sqlite"), 10); err == nil {
+		t.Fatalf("expected error for missing DB")
+	}
+	emptyDB := filepath.Join(dir, "empty.sqlite")
+	edb, _ := sql.Open("sqlite3", emptyDB)
+	_, _ = edb.Exec("CREATE TABLE OTHER (id INT)")
+	_ = edb.Close()
+	if _, err := Read(emptyDB, 10); err == nil {
+		t.Fatalf("expected error when ZMTPODCAST is absent")
+	}
+
+	// Fallback when all shows are unsubscribed: WriteFiles still exports feeds with URLs.
+	zero := int64(0)
+	unsubOnly := &Export{Shows: []Show{{Title: "Fallback", FeedURL: "https://example.com/fb.xml", Subscribed: &zero}}}
+	if n, err := unsubOnly.WriteFiles(filepath.Join(dir, "fb.json"), filepath.Join(dir, "fb.opml")); err != nil || n != 1 {
+		t.Fatalf("unsubscribed fallback = (%d, %v), want (1, nil)", n, err)
 	}
 }

@@ -187,8 +187,10 @@ func planChunks(durationSec float64, chapters []api.Chapter, maxChunkSec float64
 			if e > sp.EndSec {
 				e = sp.EndSec
 			}
-			if e-s >= 0.25 {
+			if e-s >= 0.05 {
 				bounded = append(bounded, timeChunk{StartSec: s, EndSec: e})
+			} else if len(bounded) > 0 {
+				bounded[len(bounded)-1].EndSec = e
 			}
 		}
 	}
@@ -567,7 +569,7 @@ func groupWordsIntoSegments(words []wordAnnotation) []Segment {
 		if len(curWords) > 0 {
 			pause := ws - curEnd
 			speakerChanged := w.Speaker != "" && curSpeaker != "" && w.Speaker != curSpeaker
-			tooLong := (we - curStart) >= 12.0 || len(curWords) >= 24
+			tooLong := (we-curStart) >= 12.0 || len(curWords) >= 24
 			if speakerChanged || pause > 1.8 || tooLong {
 				flush()
 			}

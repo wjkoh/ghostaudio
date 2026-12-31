@@ -136,3 +136,37 @@ func TestQuietHoursDaytimeAndFullDay(t *testing.T) {
 		t.Fatalf("expected error for negative volume")
 	}
 }
+
+func TestLoadOrDefaultAndWriteDefaultConfig(t *testing.T) {
+	tmp := t.TempDir()
+	missing := filepath.Join(tmp, "does-not-exist.yaml")
+	cfg, err := LoadOrDefault(missing)
+	if err != nil || cfg.ControlAddr != DefaultControlAddr {
+		t.Fatalf("LoadOrDefault missing = (%+v, %v)", cfg, err)
+	}
+	if cfgEmpty, err := LoadOrDefault(""); err != nil || cfgEmpty.ControlAddr != DefaultControlAddr {
+		t.Fatalf("LoadOrDefault empty = (%+v, %v)", cfgEmpty, err)
+	}
+
+	cfgPath := filepath.Join(tmp, "sub", "config.yaml")
+	if err := WriteDefaultConfig(cfgPath, false); err != nil {
+		t.Fatalf("WriteDefaultConfig create: %v", err)
+	}
+	if err := WriteDefaultConfig(cfgPath, false); err == nil {
+		t.Fatalf("expected error when overwriting without force")
+	}
+	if err := WriteDefaultConfig(cfgPath, true); err != nil {
+		t.Fatalf("WriteDefaultConfig overwrite: %v", err)
+	}
+
+	loaded, err := LoadOrDefault(cfgPath)
+	if err != nil || !loaded.AllowsAutoTranscribe("audiobook") {
+		t.Fatalf("LoadOrDefault round-trip = (%+v, %v)", loaded, err)
+	}
+
+	badPath := filepath.Join(tmp, "bad.yaml")
+	_ = os.WriteFile(badPath, []byte(":::not-valid-yaml:::\n\t["), 0o600)
+	if _, err := LoadOrDefault(badPath); err == nil {
+		t.Fatalf("expected error for malformed YAML")
+	}
+}
