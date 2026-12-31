@@ -17,26 +17,32 @@ func TestBilingualFTS5EnglishAndKoreanAgglutinativeSearch(t *testing.T) {
 
 	segs := []transcribe.Segment{
 		{StartSec: 10.0, EndSec: 18.5, Speaker: "Host", Text: "Today we discuss scaling laws and distributed inference on Apple Silicon."},
-		{StartSec: 45.0, EndSec: 54.0, Speaker: "Narrator", Text: "고독한 낭독회에서 붓다의 가르침을 차분하게 읽어드립니다."},
+		{StartSec: 45.0, EndSec: 54.0, Speaker: "Narrator", Text: "심야낭독회에서 붓다의 가르침을 차분하게 읽어드립니다."},
 		{StartSec: 120.0, EndSec: 132.0, Speaker: "Guest", Text: "Memory bandwidth dominates decode latency for local models."},
 	}
 	if err := st.ReplaceTranscriptSegments("media-1", "gemini", segs); err != nil {
 		t.Fatalf("ReplaceTranscriptSegments: %v", err)
 	}
 
-	// English unicode61 word match.
-	enHits, err := st.SearchTranscripts("scaling laws", "", 10)
+	// English unicode61 word match with FTS5 operators stripped safely.
+	enHits, err := st.SearchTranscripts(`"scaling" (laws) -+/*`, "", 10)
 	if err != nil || len(enHits) != 1 || enHits[0].StartSec != 10.0 {
 		t.Fatalf("English search = (%+v, %v), want 1 hit at 10.0s", enHits, err)
 	}
 
-	// Korean 3-char trigram match across agglutinative particle ("낭독회" inside "낭독회에서").
-	koTri, err := st.SearchTranscripts("낭독회", "", 10)
-	if err != nil || len(koTri) != 1 || koTri[0].StartSec != 45.0 {
-		t.Fatalf("Korean 3-char trigram search = (%+v, %v), want 1 hit at 45.0s", koTri, err)
+	// Multi-word Korean stem+particle query ("붓다 가르침" matching "붓다의 가르침을") via prefix-wildcard BM25.
+	koMulti, err := st.SearchTranscripts("붓다 가르침", "", 10)
+	if err != nil || len(koMulti) != 1 || koMulti[0].StartSec != 45.0 {
+		t.Fatalf("Multi-word Korean prefix search = (%+v, %v), want 1 hit at 45.0s", koMulti, err)
 	}
 
-	// Korean 2-char noun fallback ("붓다" inside "붓다의").
+	// Mid-word compound noun ("낭독회" inside "심야낭독회에서") via trigram fallback.
+	koMid, err := st.SearchTranscripts("낭독회", "", 10)
+	if err != nil || len(koMid) != 1 || koMid[0].StartSec != 45.0 {
+		t.Fatalf("Mid-word Korean trigram search = (%+v, %v), want 1 hit at 45.0s", koMid, err)
+	}
+
+	// Korean 2-char stem ("붓다" inside "붓다의") via prefix-wildcard FTS5.
 	koTwo, err := st.SearchTranscripts("붓다", "media-1", 10)
 	if err != nil || len(koTwo) != 1 || koTwo[0].StartSec != 45.0 {
 		t.Fatalf("Korean 2-char search = (%+v, %v), want 1 hit at 45.0s", koTwo, err)

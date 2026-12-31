@@ -170,7 +170,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts_en USING fts5(
 	media_id UNINDEXED,
 	seg_id UNINDEXED,
 	text,
-	tokenize='unicode61'
+	tokenize='porter unicode61'
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts_trigram USING fts5(
@@ -419,9 +419,65 @@ func (s *Store) ReplaceTranscriptSegments(mediaID, source string, segments []tra
 	return tx.Commit()
 }
 
-// SearchTranscripts queries both unicode61 FTS5 and trigram FTS5 (falling back
-// to LIKE for ultra-short <3-char CJK queries such as 2-syllable Korean nouns)
-// so both English words and Korean agglutinative words match reliably.
+const (
+	maxFTSQueryRunes  = 512
+	maxFTSQueryTokens = 24
+)
+
+func formatFTSToken(tok string) (formatted string, substantial bool) {
+	runes := []rune(tok)
+	if len(runes) == 0 {
+		return "", false
+	}
+	if len(runes) == 1 && runes[0] < 128 {
+		return `"` + tok + `"`, false
+	}
+	return `"` + tok + `"*`, true
+}
+
+// sanitizeFTSQuery strips FTS5 operators and punctuation, splits Unicode
+// letters and numbers, and emits prefix-wildcard tokens ("tok"*) so both
+// English terms and multi-word Korean stems with particles match via BM25.
+func sanitizeFTSQuery(raw string) string {
+	runes := []rune(raw)
+	if len(runes) > maxFTSQueryRunes {
+		runes = runes[:maxFTSQueryRunes]
+	}
+	var tokens []string
+	hasSubstantial := false
+	var cur strings.Builder
+	for _, r := range runes {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			cur.WriteRune(r)
+		} else if cur.Len() > 0 {
+			tok, sub := formatFTSToken(cur.String())
+			if sub {
+				hasSubstantial = true
+			}
+			tokens = append(tokens, tok)
+			cur.Reset()
+			if len(tokens) >= maxFTSQueryTokens {
+				break
+			}
+		}
+	}
+	if cur.Len() > 0 && len(tokens) < maxFTSQueryTokens {
+		tok, sub := formatFTSToken(cur.String())
+		if sub {
+			hasSubstantial = true
+		}
+		tokens = append(tokens, tok)
+	}
+	if !hasSubstantial {
+		return ""
+	}
+	return strings.Join(tokens, " ")
+}
+
+// SearchTranscripts queries porter unicode61 with prefix-wildcard tokens first
+// (handling English and multi-word Korean stem+particle queries via BM25),
+// falls back to trigram FTS5 for mid-word Korean compound nouns, and uses LIKE
+// as a final safety net for ultra-short mid-word substrings.
 func (s *Store) SearchTranscripts(query, mediaID string, limit int) ([]TranscriptMatch, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -431,16 +487,26 @@ func (s *Store) SearchTranscripts(query, mediaID string, limit int) ([]Transcrip
 		limit = 20
 	}
 
-	ftsTable := "transcript_fts_en"
-	if containsNonASCII(q) {
-		if len([]rune(q)) >= 3 {
-			ftsTable = "transcript_fts_trigram"
-		} else {
-			return s.searchTranscriptsLike(q, mediaID, limit)
+	// 1. Prefix-wildcard FTS5 on porter unicode61 (fast BM25 for English and Korean stems).
+	if ftsQuery := sanitizeFTSQuery(q); ftsQuery != "" {
+		if hits, err := s.queryFTSTable("transcript_fts_en", ftsQuery, mediaID, limit); err == nil && len(hits) > 0 {
+			return hits, nil
 		}
 	}
 
-	escaped := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+	// 2. Trigram FTS5 for mid-word compound nouns (e.g. "낭독회" inside "심야낭독회").
+	if len([]rune(q)) >= 3 {
+		escaped := `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+		if hits, err := s.queryFTSTable("transcript_fts_trigram", escaped, mediaID, limit); err == nil && len(hits) > 0 {
+			return hits, nil
+		}
+	}
+
+	// 3. Substring LIKE safety net for short (<3 rune) mid-word queries.
+	return s.searchTranscriptsLike(q, mediaID, limit)
+}
+
+func (s *Store) queryFTSTable(ftsTable, matchExpr, mediaID string, limit int) ([]TranscriptMatch, error) {
 	var rows *sql.Rows
 	var err error
 	if mediaID != "" {
@@ -451,7 +517,7 @@ func (s *Store) SearchTranscripts(query, mediaID string, limit int) ([]Transcrip
 			WHERE f.text MATCH ? AND f.media_id = ?
 			ORDER BY bm25(%s)
 			LIMIT ?
-		`, ftsTable, ftsTable), escaped, mediaID, limit)
+		`, ftsTable, ftsTable), matchExpr, mediaID, limit)
 	} else {
 		rows, err = s.db.Query(fmt.Sprintf(`
 			SELECT s.media_id, s.start_sec, s.end_sec, s.speaker, s.text
@@ -460,21 +526,13 @@ func (s *Store) SearchTranscripts(query, mediaID string, limit int) ([]Transcrip
 			WHERE f.text MATCH ?
 			ORDER BY bm25(%s)
 			LIMIT ?
-		`, ftsTable, ftsTable), escaped, limit)
+		`, ftsTable, ftsTable), matchExpr, limit)
 	}
-	if err != nil {
-		return s.searchTranscriptsLike(q, mediaID, limit)
-	}
-	defer rows.Close()
-	out, err := scanMatches(rows)
 	if err != nil {
 		return nil, err
 	}
-	if len(out) == 0 && ftsTable == "transcript_fts_en" {
-		// Retry trigram for partial words or mixed terms.
-		return s.searchTranscriptsLike(q, mediaID, limit)
-	}
-	return out, nil
+	defer rows.Close()
+	return scanMatches(rows)
 }
 
 func (s *Store) searchTranscriptsLike(q, mediaID string, limit int) ([]TranscriptMatch, error) {
@@ -603,13 +661,4 @@ func (s *Store) ListInboxRequests(status string) ([]InboxRequest, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-func containsNonASCII(s string) bool {
-	for _, r := range s {
-		if r > unicode.MaxASCII {
-			return true
-		}
-	}
-	return false
 }
