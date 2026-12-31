@@ -19,6 +19,7 @@ import (
 	"github.com/wjkoh/ghostaudio/internal/config"
 	"github.com/wjkoh/ghostaudio/internal/daemon"
 	"github.com/wjkoh/ghostaudio/internal/library"
+	"github.com/wjkoh/ghostaudio/internal/podcasts/appleexport"
 	"github.com/wjkoh/ghostaudio/internal/store"
 	"github.com/wjkoh/ghostaudio/internal/transcribe"
 	"github.com/wjkoh/ghostaudio/internal/tui"
@@ -71,6 +72,8 @@ func main() {
 		err = runSubscribe(os.Args[2:])
 	case "import-opml":
 		err = runImportOPML(os.Args[2:])
+	case "sync-apple-podcasts":
+		err = runSyncApplePodcasts(os.Args[2:])
 	case "fetch-yt":
 		err = runFetchYT(os.Args[2:])
 	case "transcribe":
@@ -439,6 +442,62 @@ func runImportOPML(args []string) error {
 	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/import-opml", map[string]any{"path": abs})
 }
 
+func runSyncApplePodcasts(args []string) error {
+	cfgPath := config.DefaultConfigPath()
+	cfg, err := config.LoadOrDefault(cfgPath)
+	if err != nil {
+		cfg = config.Default()
+	}
+	dbPath := appleexport.DefaultDBPath()
+	var exportOnly bool
+	var limit int
+	fs := flag.NewFlagSet("sync-apple-podcasts", flag.ContinueOnError)
+	fs.StringVar(&cfgPath, "config", cfgPath, "config path")
+	fs.StringVar(&dbPath, "db", dbPath, "path to Apple Podcasts MTLibrary.sqlite")
+	fs.IntVar(&limit, "limit", 200, "maximum recent played episodes to extract")
+	fs.BoolVar(&exportOnly, "export-only", false, "write OPML and JSON exports without importing into GhostAudio SQLite")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if loaded, err := config.LoadOrDefault(cfgPath); err == nil {
+		cfg = loaded
+	}
+
+	exp, err := appleexport.Read(dbPath, limit)
+	if err != nil {
+		return err
+	}
+	jsonPath := filepath.Join(cfg.StateDir, "apple-podcasts-export.json")
+	opmlPath := filepath.Join(cfg.StateDir, "apple-podcasts.opml")
+	activeOPML, err := exp.WriteFiles(jsonPath, opmlPath)
+	if err != nil {
+		return err
+	}
+
+	var importedShows, importedEps int
+	if !exportOnly {
+		st, err := store.Open(filepath.Join(cfg.StateDir, "state.sqlite"))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		importedShows, importedEps, err = exp.ImportIntoStore(st)
+		if err != nil {
+			return err
+		}
+	}
+
+	fmt.Printf("Extracted %d shows (%d active OPML feeds) and %d played episodes from Apple Podcasts:\n", len(exp.Shows), activeOPML, len(exp.RecentEpisodes))
+	for _, s := range exp.Shows {
+		fmt.Printf("  - %s (played %d/%d) %s\n", s.Title, s.EpisodesPlayed, s.EpisodesTotal, s.FeedURL)
+	}
+	if !exportOnly {
+		fmt.Printf("\nImported %d active shows and %d recent episodes into %s\n", importedShows, importedEps, filepath.Join(cfg.StateDir, "state.sqlite"))
+	}
+	fmt.Printf("Wrote:\n  %s\n  %s\n", jsonPath, opmlPath)
+	return nil
+}
+
 func runFetchYT(args []string) error {
 	cfg := config.Default()
 	var dest string
@@ -639,6 +698,7 @@ Usage:
   ghostaudio seek|vol|rate|sleep [--zone ID] <value>
   ghostaudio subscribe <feed-url>            Follow a podcast RSS feed in the daemon
   ghostaudio import-opml <file.opml>         Import podcast subscriptions from any OPML file
+  ghostaudio sync-apple-podcasts             One-shot read-only export & import from macOS Apple Podcasts
   ghostaudio fetch-yt <youtube-url>          Download native M4A audio, chapters, and captions
   ghostaudio transcribe [--force] <media-id> Transcribe via Gemini Transcribe 1
   ghostaudio doctor                          Verify media roots and optional integrations
