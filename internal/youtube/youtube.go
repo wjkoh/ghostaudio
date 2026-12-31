@@ -34,8 +34,11 @@ type FetchResult struct {
 	Segments  []transcribe.Segment `json:"segments,omitempty"`
 }
 
-// Fetch downloads native M4A audio plus .info.json chapters and subtitles via
-// PATH-first yt-dlp without requiring ffmpeg in the ghostaudio flake closure.
+// Fetch downloads native M4A audio plus .info.json chapters and single-language
+// captions via PATH-first yt-dlp without requiring ffmpeg in the ghostaudio flake
+// closure. Subtitle fetches run as a best-effort second pass targeting the video's
+// original language so YouTube HTTP 429 rate limits on auto-translated tracks
+// never abort the audio download.
 func Fetch(ctx context.Context, cfg config.Config, videoURL, destDir string) (FetchResult, error) {
 	ytdlp, err := cfg.ResolveHelper("yt-dlp")
 	if err != nil {
@@ -50,10 +53,6 @@ func Fetch(ctx context.Context, cfg config.Config, videoURL, destDir string) (Fe
 		"-f", "bestaudio[ext=m4a]/bestaudio",
 		"--no-playlist",
 		"--write-info-json",
-		"--write-subs",
-		"--write-auto-subs",
-		"--sub-langs", "en.*,ko.*",
-		"--sub-format", "json3/vtt",
 		"--print", "after_move:filepath",
 		"-o", outTemplate,
 		videoURL,
@@ -88,6 +87,28 @@ func Fetch(ctx context.Context, cfg config.Config, videoURL, destDir string) (Fe
 		res.Metadata = meta
 	}
 
+	res.Segments = loadSubtitleSidecars(audioPath, stem)
+	if len(res.Segments) == 0 {
+		subLang := preferredSubLang(infoPath)
+		subArgs := []string{
+			"--skip-download",
+			"--no-playlist",
+			"--write-subs",
+			"--write-auto-subs",
+			"--sub-langs", subLang,
+			"--sub-format", "json3/vtt",
+			"--ignore-errors",
+			"-o", stem + ".%(ext)s",
+			videoURL,
+		}
+		// Best-effort: never fail the audio download if YouTube rate-limits captions.
+		_ = exec.CommandContext(ctx, ytdlp, subArgs...).Run()
+		res.Segments = loadSubtitleSidecars(audioPath, stem)
+	}
+	return res, nil
+}
+
+func loadSubtitleSidecars(audioPath, stem string) []transcribe.Segment {
 	// Load best available Tier 1 subtitle sidecar (.json3 preferred, then .vtt).
 	// Use ReadDir prefix matching instead of filepath.Glob because YouTube filenames
 	// contain literal square brackets like "[videoID]" which Glob treats as character classes.
@@ -107,25 +128,76 @@ func Fetch(ctx context.Context, cfg config.Config, videoURL, destDir string) (Fe
 		if strings.HasSuffix(strings.ToLower(m), ".json3") {
 			if raw, err := os.ReadFile(m); err == nil {
 				if segs, err := ParseJSON3(raw); err == nil && len(segs) > 0 {
-					res.Segments = segs
-					break
+					return segs
 				}
 			}
 		}
 	}
-	if len(res.Segments) == 0 {
-		for _, m := range sidecars {
-			if strings.HasSuffix(strings.ToLower(m), ".vtt") {
-				if raw, err := os.ReadFile(m); err == nil {
-					if segs := rss.ParseVTTOrSRT(string(raw)); len(segs) > 0 {
-						res.Segments = segs
-						break
-					}
+	for _, m := range sidecars {
+		if strings.HasSuffix(strings.ToLower(m), ".vtt") {
+			if raw, err := os.ReadFile(m); err == nil {
+				if segs := rss.ParseVTTOrSRT(string(raw)); len(segs) > 0 {
+					return segs
 				}
 			}
 		}
 	}
-	return res, nil
+	return nil
+}
+
+// preferredSubLang selects a single original subtitle language from yt-dlp's
+// .info.json so yt-dlp does not trigger YouTube HTTP 429 rate limits by
+// requesting multiple auto-translated caption tracks.
+func preferredSubLang(infoPath string) string {
+	raw, err := os.ReadFile(infoPath)
+	if err != nil {
+		return "en"
+	}
+	var doc struct {
+		Language          string                     `json:"language"`
+		Subtitles         map[string]json.RawMessage `json:"subtitles"`
+		AutomaticCaptions map[string]json.RawMessage `json:"automatic_captions"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "en"
+	}
+	if lang := normalizeSubLang(doc.Language); lang != "" {
+		return lang
+	}
+	for k := range doc.AutomaticCaptions {
+		if strings.HasSuffix(strings.ToLower(k), "-orig") {
+			if lang := normalizeSubLang(strings.TrimSuffix(k, "-orig")); lang != "" {
+				return lang
+			}
+		}
+	}
+	for _, candidate := range []string{"en", "ko"} {
+		if _, ok := doc.Subtitles[candidate]; ok {
+			return candidate
+		}
+	}
+	for _, candidate := range []string{"en", "ko"} {
+		if _, ok := doc.AutomaticCaptions[candidate]; ok {
+			return candidate
+		}
+	}
+	return "en"
+}
+
+func normalizeSubLang(lang string) string {
+	s := strings.TrimSpace(strings.ToLower(lang))
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(s, "-_"); idx > 0 {
+		s = s[:idx]
+	}
+	for _, r := range s {
+		if r < 'a' || r > 'z' {
+			return ""
+		}
+	}
+	return s
 }
 
 // ParseInfoJSON extracts metadata and embedded YouTube chapter markers from a

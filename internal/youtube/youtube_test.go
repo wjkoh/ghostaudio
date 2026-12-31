@@ -124,4 +124,113 @@ printf '%s\n' "$STEM.m4a"
 	if _, err := Fetch(context.Background(), cfg3, "https://youtu.be/bad", t.TempDir()); err == nil {
 		t.Fatalf("expected error when yt-dlp exits non-zero")
 	}
+
+	// Case 4: Two-phase Korean video fetches single original lang "ko" on phase 2.
+	dest4 := t.TempDir()
+	logFile := filepath.Join(dest4, "args.log")
+	cfg4 := makeMockHelper(t, `
+printf '%s\n' "$*" >> "`+logFile+`"
+DEST="`+dest4+`"
+STEM="$DEST/Channel - KoreanTalk [id4]"
+case "$*" in
+  *--skip-download*)
+    cat > "$STEM.ko.json3" <<'JSON'
+{"events":[{"tStartMs":500,"dDurationMs":1500,"segs":[{"utf8":"한국어 자막"}]}]}
+JSON
+    ;;
+  *)
+    printf 'fake-m4a' > "$STEM.m4a"
+    cat > "$STEM.info.json" <<'JSON'
+{"id":"id4","title":"KoreanTalk","channel":"Channel","language":"ko","duration":120}
+JSON
+    printf '%s\n' "$STEM.m4a"
+    ;;
+esac
+`)
+	res4, err := Fetch(context.Background(), cfg4, "https://youtu.be/id4", dest4)
+	if err != nil {
+		t.Fatalf("Fetch two-phase ko: %v", err)
+	}
+	if len(res4.Segments) != 1 || res4.Segments[0].Text != "한국어 자막" {
+		t.Fatalf("unexpected two-phase segments: %+v", res4.Segments)
+	}
+	argsRaw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(argsRaw); !containsAll(got, "--sub-langs ko", "--ignore-errors") {
+		t.Fatalf("expected single-lang ko subtitle fetch, got args:\n%s", got)
+	}
+
+	// Case 5: Phase 2 subtitle HTTP 429 must not fail the audio download.
+	dest5 := t.TempDir()
+	cfg5 := makeMockHelper(t, `
+DEST="`+dest5+`"
+STEM="$DEST/Channel - RateLimited [id5]"
+case "$*" in
+  *--skip-download*)
+    echo "ERROR: HTTP Error 429: Too Many Requests" >&2
+    exit 1
+    ;;
+  *)
+    printf 'fake-m4a' > "$STEM.m4a"
+    cat > "$STEM.info.json" <<'JSON'
+{"id":"id5","title":"RateLimited","channel":"Channel","language":"ko","duration":90}
+JSON
+    printf '%s\n' "$STEM.m4a"
+    ;;
+esac
+`)
+	res5, err := Fetch(context.Background(), cfg5, "https://youtu.be/id5", dest5)
+	if err != nil {
+		t.Fatalf("Fetch should succeed despite subtitle 429: %v", err)
+	}
+	if res5.AudioPath == "" || res5.Metadata.Title != "RateLimited" || len(res5.Segments) != 0 {
+		t.Fatalf("unexpected rate-limited Fetch result: %+v", res5)
+	}
+}
+
+func TestPreferredSubLang(t *testing.T) {
+	tmp := t.TempDir()
+	cases := []struct {
+		name string
+		json string
+		want string
+	}{
+		{"explicit-ko", `{"language":"ko"}`, "ko"},
+		{"explicit-en-US", `{"language":"en-US"}`, "en"},
+		{"orig-auto-caption", `{"automatic_captions":{"ko-orig":[{}],"en":[{}]}}`, "ko"},
+		{"manual-subtitle-ko", `{"subtitles":{"ko":[{}]}}`, "ko"},
+		{"fallback-en", `{}`, "en"},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(tmp, tc.name+".info.json")
+		if err := os.WriteFile(p, []byte(tc.json), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := preferredSubLang(p); got != tc.want {
+			t.Fatalf("%s: preferredSubLang = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := preferredSubLang(filepath.Join(tmp, "missing.info.json")); got != "en" {
+		t.Fatalf("missing info.json: got %q, want en", got)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if !stringContains(s, sub) {
+			return false
+		}
+	}
+	return true
+}
+
+func stringContains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }

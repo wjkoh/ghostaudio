@@ -37,17 +37,24 @@ type Server struct {
 	mcpHandler     http.Handler
 	newTranscriber func(apiKey string) transcribe.Transcriber
 
-	mu          sync.RWMutex
-	streams     map[string]string // deterministic HMAC token -> validated absolute audio file path
-	zones       map[string]player.ZonePlayer
-	activeMedia map[string]activeZoneMedia // zone_id -> active catalog media metadata
-	localPlayer *darwin.Player
+	mu                 sync.RWMutex
+	streams            map[string]string // deterministic HMAC token -> validated absolute audio file path
+	zones              map[string]player.ZonePlayer
+	activeMedia        map[string]activeZoneMedia // zone_id -> active catalog media metadata
+	repeatCancel       map[string]context.CancelFunc
+	repeatGen          uint64
+	repeatPollInterval time.Duration
+	repeatWG           sync.WaitGroup
+	localPlayer        *darwin.Player
 }
 
 type activeZoneMedia struct {
-	MediaID string
-	Title   string
-	Artist  string
+	MediaID     string
+	Title       string
+	Artist      string
+	RepeatPass  int
+	RepeatTotal int
+	Gen         uint64
 }
 
 // New creates a daemon Server initialized with a persistent SQLite WAL database
@@ -81,21 +88,32 @@ func New(cfg config.Config, version string) (*Server, error) {
 		newTranscriber: func(apiKey string) transcribe.Transcriber {
 			return transcribe.NewGeminiClient(apiKey)
 		},
-		streams:     make(map[string]string),
-		zones:       map[string]player.ZonePlayer{"mac-local": localPl},
-		activeMedia: make(map[string]activeZoneMedia),
-		localPlayer: localPl,
+		streams:            make(map[string]string),
+		zones:              map[string]player.ZonePlayer{"mac-local": localPl},
+		activeMedia:        make(map[string]activeZoneMedia),
+		repeatCancel:       make(map[string]context.CancelFunc),
+		repeatPollInterval: 2 * time.Second,
+		localPlayer:        localPl,
 	}
 	srv.mcpHandler = mcpserver.NewHandler(version, srv)
 	return srv, nil
 }
 
-// Close stops local CoreAudio playback and closes SQLite cleanly.
+// Close stops repeat watchers, local CoreAudio playback, and closes SQLite cleanly.
 func (s *Server) Close() {
 	s.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.repeatCancel))
+	for id, fn := range s.repeatCancel {
+		cancels = append(cancels, fn)
+		delete(s.repeatCancel, id)
+	}
 	lp := s.localPlayer
 	s.localPlayer = nil
 	s.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	s.repeatWG.Wait()
 	if lp != nil {
 		lp.Close()
 	}
@@ -256,8 +274,8 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 			})
 			continue
 		}
-		if st.MediaID == "" && st.Kind != "sonos" && st.State != "STOPPED" {
-			if am, ok := activeCopy[st.ZoneID]; ok {
+		if am, ok := activeCopy[st.ZoneID]; ok {
+			if st.MediaID == "" && st.Kind != "sonos" && st.State != "STOPPED" {
 				st.MediaID = am.MediaID
 				if st.Title == "" {
 					st.Title = am.Title
@@ -265,6 +283,10 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 				if st.Artist == "" {
 					st.Artist = am.Artist
 				}
+			}
+			if am.RepeatTotal != 0 && (st.MediaID == "" || st.MediaID == am.MediaID) {
+				st.RepeatPass = am.RepeatPass
+				st.RepeatTotal = am.RepeatTotal
 			}
 		}
 		if st.MediaID != "" {
@@ -365,6 +387,7 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/resume", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Resume(ctx) }))
 	mux.HandleFunc("POST /api/v1/stop", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error {
 		s.saveActiveZoneBookmark(ctx, p)
+		s.cancelRepeat(p.ID())
 		s.mu.Lock()
 		delete(s.activeMedia, p.ID())
 		s.mu.Unlock()

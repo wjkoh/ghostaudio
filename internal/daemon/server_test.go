@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -276,39 +277,65 @@ func TestLoopbackOriginUserinfoSpoofAndHandlers(t *testing.T) {
 }
 
 type fakeZonePlayer struct {
-	id      string
-	name    string
-	kind    string
-	state   string
-	posSec  float64
-	seekSec float64
+	mu        sync.Mutex
+	id        string
+	name      string
+	kind      string
+	state     string
+	mediaID   string
+	posSec    float64
+	seekSec   float64
+	playCalls int
 }
 
 func (f *fakeZonePlayer) ID() string   { return f.id }
 func (f *fakeZonePlayer) Name() string { return f.name }
 func (f *fakeZonePlayer) Kind() string { return f.kind }
 func (f *fakeZonePlayer) Play(_ context.Context, _ string, _ string, startSec float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.state = "PLAYING"
 	f.posSec = startSec
+	f.playCalls++
 	return nil
 }
-func (f *fakeZonePlayer) Pause(_ context.Context) error  { f.state = "PAUSED"; return nil }
-func (f *fakeZonePlayer) Resume(_ context.Context) error { f.state = "PLAYING"; return nil }
-func (f *fakeZonePlayer) Stop(_ context.Context) error   { f.state = "STOPPED"; return nil }
+func (f *fakeZonePlayer) Pause(_ context.Context) error {
+	f.mu.Lock()
+	f.state = "PAUSED"
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeZonePlayer) Resume(_ context.Context) error {
+	f.mu.Lock()
+	f.state = "PLAYING"
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeZonePlayer) Stop(_ context.Context) error {
+	f.mu.Lock()
+	f.state = "STOPPED"
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeZonePlayer) Seek(_ context.Context, sec float64) error {
+	f.mu.Lock()
 	f.seekSec = sec
 	f.posSec = sec
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeZonePlayer) SetVolume(_ context.Context, _ int) error               { return nil }
 func (f *fakeZonePlayer) SetRate(_ context.Context, _ float64) error             { return nil }
 func (f *fakeZonePlayer) SetSleepTimer(_ context.Context, _ time.Duration) error { return nil }
 func (f *fakeZonePlayer) Status(_ context.Context) (api.ZoneStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return api.ZoneStatus{
 		ZoneID:      f.id,
 		Name:        f.name,
 		Kind:        f.kind,
 		State:       f.state,
+		MediaID:     f.mediaID,
 		PositionSec: f.posSec,
 		DurationSec: 120,
 		Volume:      30,
@@ -484,5 +511,131 @@ func TestFetchEpisodeTranscribeSeekBookmarksAndHelpers(t *testing.T) {
 	}
 	if key, err := loadOrCreateStreamKey(""); err != nil || len(key) != 32 {
 		t.Fatalf("ephemeral loadOrCreateStreamKey failed: len=%d err=%v", len(key), err)
+	}
+}
+
+func TestPlayRepeatPassesPauseAndStopCancellation(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "lib")
+	podPath := filepath.Join(libDir, "podcasts", "briefing.wav")
+	writeMiniWAV(t, podPath, 1.0)
+
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.LibraryRoots = []string{libDir}
+	cfg.SonosEnabled = false
+
+	srv, err := New(cfg, "0.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.repeatPollInterval = 10 * time.Millisecond
+
+	if _, err := srv.ScanAndPersist(); err != nil {
+		t.Fatal(err)
+	}
+	podID := srv.Catalog().List()[0].ID
+
+	fp := &fakeZonePlayer{id: "lounge", name: "Lounge", kind: "darwin", state: "STOPPED", mediaID: podID}
+	srv.RegisterZone(fp)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7440"+path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ControlHandler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Reject invalid repeat < -1.
+	if rec := do(http.MethodPost, "/api/v1/play", `{"zone_id":"lounge","media_id":"`+podID+`","repeat":-2}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for repeat=-2, got %d", rec.Code)
+	}
+
+	// Play with repeat=2: Pass 1 starts immediately.
+	rec := do(http.MethodPost, "/api/v1/play", `{"zone_id":"lounge","media_id":"`+podID+`","repeat":2}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"repeat_total":2`) {
+		t.Fatalf("POST /api/v1/play repeat=2 = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Let watcher observe Pass 1 PLAYING, then simulate natural track completion.
+	time.Sleep(35 * time.Millisecond)
+	fp.mu.Lock()
+	fp.state = "STOPPED"
+	fp.posSec = 0
+	fp.mu.Unlock()
+
+	// Wait for watcher to trigger Pass 2.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fp.mu.Lock()
+		calls := fp.playCalls
+		fp.mu.Unlock()
+		if calls >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	fp.mu.Lock()
+	if fp.playCalls != 2 {
+		fp.mu.Unlock()
+		t.Fatalf("expected 2 play calls after Pass 1 end, got %d", fp.playCalls)
+	}
+	fp.mu.Unlock()
+
+	// Verify ZoneStatuses surfaces repeat_pass=2, repeat_total=2.
+	var found bool
+	for _, z := range srv.ZoneStatuses(context.Background()) {
+		if z.ZoneID == "lounge" {
+			found = true
+			if z.RepeatPass != 2 || z.RepeatTotal != 2 {
+				t.Fatalf("expected repeat 2/2, got %d/%d", z.RepeatPass, z.RepeatTotal)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("lounge zone not found in ZoneStatuses")
+	}
+
+	// Manual pause during Pass 2 must NOT trigger another play.
+	_ = do(http.MethodPost, "/api/v1/pause", `{"zone_id":"lounge"}`)
+	time.Sleep(35 * time.Millisecond)
+	fp.mu.Lock()
+	if fp.playCalls != 2 {
+		fp.mu.Unlock()
+		t.Fatalf("expected pause not to replay, playCalls=%d", fp.playCalls)
+	}
+	fp.mu.Unlock()
+
+	// Resume and finish Pass 2: watcher should exit without starting a 3rd pass.
+	_ = do(http.MethodPost, "/api/v1/resume", `{"zone_id":"lounge"}`)
+	time.Sleep(35 * time.Millisecond)
+	fp.mu.Lock()
+	fp.state = "STOPPED"
+	fp.posSec = 0
+	fp.mu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	fp.mu.Lock()
+	if fp.playCalls != 2 {
+		fp.mu.Unlock()
+		t.Fatalf("expected no 3rd pass after repeat=2 completed, got %d", fp.playCalls)
+	}
+	fp.mu.Unlock()
+
+	// Infinite loop (-1) must cancel cleanly on /api/v1/stop.
+	recInf := do(http.MethodPost, "/api/v1/play", `{"zone_id":"lounge","media_id":"`+podID+`","repeat":-1}`)
+	if recInf.Code != http.StatusOK || !strings.Contains(recInf.Body.String(), `"repeat_total":-1`) {
+		t.Fatalf("POST /api/v1/play repeat=-1 = %d: %s", recInf.Code, recInf.Body.String())
+	}
+	time.Sleep(30 * time.Millisecond)
+	if recStop := do(http.MethodPost, "/api/v1/stop", `{"zone_id":"lounge"}`); recStop.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/stop = %d", recStop.Code)
+	}
+	time.Sleep(40 * time.Millisecond)
+	fp.mu.Lock()
+	callsAfterStop := fp.playCalls
+	fp.mu.Unlock()
+	if callsAfterStop != 3 {
+		t.Fatalf("expected stop to prevent any further repeats, playCalls=%d", callsAfterStop)
 	}
 }

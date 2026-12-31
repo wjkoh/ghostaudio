@@ -21,12 +21,14 @@ func runPlay(args []string) error {
 	cfg := config.Default()
 	var zoneID, mediaID string
 	var startSec float64
+	var repeat int
 	var force bool
 	fs := flag.NewFlagSet("play", flag.ContinueOnError)
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
 	fs.StringVar(&zoneID, "zone", "mac-local", "target zone ID")
 	fs.StringVar(&mediaID, "media-id", "", "catalog media_id to play")
 	fs.Float64Var(&startSec, "start", 0, "start offset in seconds")
+	fs.IntVar(&repeat, "repeat", 1, "total full plays (e.g. 2 plays twice, -1 loops until stopped)")
 	fs.BoolVar(&force, "force", false, "override quiet-hours guardrail")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -40,6 +42,7 @@ func runPlay(args []string) error {
 		"media_id":  mediaID,
 		"path":      path,
 		"start_sec": startSec,
+		"repeat":    repeat,
 		"force":     force,
 	})
 }

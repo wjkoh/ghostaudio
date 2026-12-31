@@ -17,6 +17,8 @@ type ZoneStatus struct {
 	Volume              int     `json:"volume"`
 	Muted               bool    `json:"muted"`
 	Rate                float64 `json:"rate"`
+	RepeatPass          int     `json:"repeat_pass,omitempty"`
+	RepeatTotal         int     `json:"repeat_total,omitempty"`
 	SleepTimerRemaining string  `json:"sleep_timer_remaining,omitempty"`
 	CoordinatorID       string  `json:"coordinator_id,omitempty"`
 }

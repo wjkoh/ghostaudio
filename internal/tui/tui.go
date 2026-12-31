@@ -168,8 +168,14 @@ func (m model) View() string {
 	} else {
 		for i, z := range m.zones {
 			cursor := "  "
-			line := fmt.Sprintf("%-15s %-6s %-15s vol:%3d%%  %.0fs/%.0fs  %s",
-				z.Name, z.Kind, z.State, z.Volume, z.PositionSec, z.DurationSec, z.Title)
+			repeatTag := ""
+			if z.RepeatTotal > 1 {
+				repeatTag = fmt.Sprintf(" [%d/%d]", z.RepeatPass, z.RepeatTotal)
+			} else if z.RepeatTotal == -1 {
+				repeatTag = " [loop]"
+			}
+			line := fmt.Sprintf("%-15s %-6s %-15s vol:%3d%%  %.0fs/%.0fs%s  %s",
+				z.Name, z.Kind, z.State, z.Volume, z.PositionSec, z.DurationSec, repeatTag, z.Title)
 			if i == m.selected {
 				cursor = "> "
 				b.WriteString(selectedStyle.Render(cursor+line) + "\n")

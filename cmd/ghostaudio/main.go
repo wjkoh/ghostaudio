@@ -210,7 +210,7 @@ Usage:
   ghostaudio serve [flags]                   Start loopback control + MCP + optional Sonos LAN daemon
   ghostaudio tui                             Launch interactive Bubble Tea TUI client
   ghostaudio status|zones|scan               Inspect active zones or rescan media roots
-  ghostaudio play [--zone ID] <path|--media-id ID>
+  ghostaudio play [--zone ID] [--repeat N] <path|--media-id ID>
   ghostaudio pause|resume|stop [--zone ID]
   ghostaudio seek|vol|rate|sleep [--zone ID] <value>
   ghostaudio subscribe <feed-url>            Follow a podcast RSS feed in the daemon
