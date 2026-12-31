@@ -1,0 +1,104 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/wjkoh/ghostaudio/internal/transcribe"
+)
+
+func TestBilingualFTS5EnglishAndKoreanAgglutinativeSearch(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open sqlite: %v", err)
+	}
+	defer st.Close()
+
+	segs := []transcribe.Segment{
+		{StartSec: 10.0, EndSec: 18.5, Speaker: "Host", Text: "Today we discuss scaling laws and distributed inference on Apple Silicon."},
+		{StartSec: 45.0, EndSec: 54.0, Speaker: "Narrator", Text: "고독한 낭독회에서 붓다의 가르침을 차분하게 읽어드립니다."},
+		{StartSec: 120.0, EndSec: 132.0, Speaker: "Guest", Text: "Memory bandwidth dominates decode latency for local models."},
+	}
+	if err := st.ReplaceTranscriptSegments("media-1", "gemini", segs); err != nil {
+		t.Fatalf("ReplaceTranscriptSegments: %v", err)
+	}
+
+	// English unicode61 word match.
+	enHits, err := st.SearchTranscripts("scaling laws", "", 10)
+	if err != nil || len(enHits) != 1 || enHits[0].StartSec != 10.0 {
+		t.Fatalf("English search = (%+v, %v), want 1 hit at 10.0s", enHits, err)
+	}
+
+	// Korean 3-char trigram match across agglutinative particle ("낭독회" inside "낭독회에서").
+	koTri, err := st.SearchTranscripts("낭독회", "", 10)
+	if err != nil || len(koTri) != 1 || koTri[0].StartSec != 45.0 {
+		t.Fatalf("Korean 3-char trigram search = (%+v, %v), want 1 hit at 45.0s", koTri, err)
+	}
+
+	// Korean 2-char noun fallback ("붓다" inside "붓다의").
+	koTwo, err := st.SearchTranscripts("붓다", "media-1", 10)
+	if err != nil || len(koTwo) != 1 || koTwo[0].StartSec != 45.0 {
+		t.Fatalf("Korean 2-char search = (%+v, %v), want 1 hit at 45.0s", koTwo, err)
+	}
+
+	// Narrow context window around 50s (±15s) returns only the 45-54s segment.
+	win, err := st.TranscriptWindow("media-1", 50.0, 15.0)
+	if err != nil || len(win) != 1 || win[0].StartSec != 45.0 {
+		t.Fatalf("TranscriptWindow = (%+v, %v), want 1 segment", win, err)
+	}
+}
+
+func TestBookmarksSubscriptionsEpisodesUsageAndInbox(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.SaveBookmark("m1", 312.5); err != nil {
+		t.Fatal(err)
+	}
+	pos, ok, err := st.GetBookmark("m1")
+	if err != nil || !ok || pos != 312.5 {
+		t.Fatalf("GetBookmark = (%v, %v, %v), want 312.5", pos, ok, err)
+	}
+
+	if err := st.UpsertSubscription(Subscription{FeedURL: "https://example.com/feed.xml", Title: "Tech Talk", Source: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	subs, err := st.ListSubscriptions()
+	if err != nil || len(subs) != 1 || subs[0].Title != "Tech Talk" {
+		t.Fatalf("ListSubscriptions = (%+v, %v)", subs, err)
+	}
+
+	if err := st.UpsertEpisode(Episode{GUID: "ep-1", ShowTitle: "Tech Talk", Title: "Episode 1", PlayheadSec: 420, LastPlayedAt: 1700000100, Source: "apple"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertEpisode(Episode{GUID: "ep-2", ShowTitle: "Tech Talk", Title: "Episode 2", PlayheadSec: 90, LastPlayedAt: 1700000200, Source: "apple"}); err != nil {
+		t.Fatal(err)
+	}
+	recent, err := st.RecentEpisodes(5)
+	if err != nil || len(recent) != 2 || recent[0].GUID != "ep-2" {
+		t.Fatalf("RecentEpisodes = (%+v, %v), want ep-2 first", recent, err)
+	}
+
+	if err := st.RecordTranscribedMinutes("2026-12-30", 42.5); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTranscribedMinutes("2026-12-30", 17.5); err != nil {
+		t.Fatal(err)
+	}
+	mins, err := st.DailyTranscribedMinutes("2026-12-30")
+	if err != nil || mins != 60.0 {
+		t.Fatalf("DailyTranscribedMinutes = (%v, %v), want 60", mins, err)
+	}
+
+	if _, err := st.AddInboxRequest("subscribe", "New Show", "https://example.com/new.xml", "recommended"); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err := st.ListInboxRequests("pending")
+	if err != nil || len(inbox) != 1 || inbox[0].Title != "New Show" {
+		t.Fatalf("ListInboxRequests = (%+v, %v)", inbox, err)
+	}
+}

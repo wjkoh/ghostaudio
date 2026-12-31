@@ -17,33 +17,40 @@ const (
 // QuietHours defines a daily window during which playback to a zone is blocked
 // unless explicitly forced.
 type QuietHours struct {
-	Enabled   bool
-	StartHour int // 0-23 inclusive
-	EndHour   int // 0-23 exclusive
+	Enabled   bool `yaml:"enabled" json:"enabled"`
+	StartHour int  `yaml:"start_hour" json:"start_hour"` // 0-23 inclusive
+	EndHour   int  `yaml:"end_hour" json:"end_hour"`     // 0-23 exclusive
 }
 
 // ZonePolicy enforces optional user-configured per-room acoustic guardrails.
 type ZonePolicy struct {
-	MaxVolume             int
-	DefaultSleepTimerMins int
-	QuietHours            QuietHours
+	MaxVolume             int        `yaml:"max_volume" json:"max_volume"`
+	DefaultSleepTimerMins int        `yaml:"default_sleep_timer_mins,omitempty" json:"default_sleep_timer_mins,omitempty"`
+	QuietHours            QuietHours `yaml:"quiet_hours,omitempty" json:"quiet_hours,omitempty"`
 }
 
 // Config holds runtime paths, network bindings, consent flags, and guardrails.
 type Config struct {
-	ControlAddr             string
-	MediaAddr               string
-	SonosEnabled            bool
-	ApplePodcastsSync       bool
-	StateDir                string
-	HelpersBinDir           string
-	LibraryRoots            []string
-	MastersRoots            []string
-	ExcludedRoots           []string
-	AutoTranscribeSources   []string
-	GeminiKeyFile           string
-	MaxTranscribeMinsPerDay int
-	ZonePolicies            map[string]ZonePolicy
+	ControlAddr             string                `yaml:"control_addr" json:"control_addr"`
+	MediaAddr               string                `yaml:"media_addr" json:"media_addr"`
+	SonosEnabled            bool                  `yaml:"sonos_enabled" json:"sonos_enabled"`
+	ApplePodcastsSync       bool                  `yaml:"apple_podcasts_sync" json:"apple_podcasts_sync"`
+	StateDir                string                `yaml:"state_dir" json:"state_dir"`
+	HelpersBinDir           string                `yaml:"helpers_bin_dir,omitempty" json:"helpers_bin_dir,omitempty"`
+	LibraryRoots            []string              `yaml:"library_roots" json:"library_roots"`
+	MastersRoots            []string              `yaml:"masters_roots,omitempty" json:"masters_roots,omitempty"`
+	ExcludedRoots           []string              `yaml:"excluded_roots,omitempty" json:"excluded_roots,omitempty"`
+	AutoTranscribeSources   []string              `yaml:"auto_transcribe_sources" json:"auto_transcribe_sources"`
+	GeminiKeyFile           string                `yaml:"gemini_key_file,omitempty" json:"gemini_key_file,omitempty"`
+	TranscribeCommand       string                `yaml:"transcribe_command,omitempty" json:"transcribe_command,omitempty"`
+	MaxTranscribeMinsPerDay int                   `yaml:"max_transcribe_minutes_per_day" json:"max_transcribe_minutes_per_day"`
+	ZonePolicies            map[string]ZonePolicy `yaml:"zone_policies,omitempty" json:"zone_policies,omitempty"`
+}
+
+// DefaultConfigPath returns ~/.config/ghostaudio/config.yaml.
+func DefaultConfigPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "ghostaudio", "config.yaml")
 }
 
 // Default returns safe generic macOS defaults with zero personal paths,

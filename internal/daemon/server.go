@@ -25,17 +25,24 @@ import (
 	"github.com/wjkoh/ghostaudio/internal/player"
 	"github.com/wjkoh/ghostaudio/internal/player/darwin"
 	"github.com/wjkoh/ghostaudio/internal/player/sonos"
+	"github.com/wjkoh/ghostaudio/internal/podcasts/apple"
+	"github.com/wjkoh/ghostaudio/internal/podcasts/opml"
+	"github.com/wjkoh/ghostaudio/internal/podcasts/rss"
+	"github.com/wjkoh/ghostaudio/internal/store"
+	"github.com/wjkoh/ghostaudio/internal/transcribe"
+	"github.com/wjkoh/ghostaudio/internal/youtube"
 )
 
-// Server coordinates the catalog, local CoreAudio and Sonos zones, loopback
-// control + read-only Streamable HTTP MCP, and optional HMAC-tokenized LAN
-// media streaming.
+// Server coordinates the catalog, SQLite FTS5 store, local CoreAudio and Sonos
+// zones, loopback control + read-only Streamable HTTP MCP, and optional
+// HMAC-tokenized LAN media streaming.
 type Server struct {
 	cfg        config.Config
 	version    string
 	startedAt  time.Time
 	streamKey  []byte
 	catalog    *library.Catalog
+	store      *store.Store
 	mcpHandler http.Handler
 
 	mu          sync.RWMutex
@@ -44,15 +51,25 @@ type Server struct {
 	localPlayer *darwin.Player
 }
 
-// New creates a daemon Server using a persistent chmod 600 stream.key inside
-// cfg.StateDir when available so paused Sonos streams survive restarts.
+// New creates a daemon Server initialized with a persistent SQLite WAL database
+// and chmod 600 stream.key inside cfg.StateDir.
 func New(cfg config.Config, version string) (*Server, error) {
 	key, err := loadOrCreateStreamKey(cfg.StateDir)
 	if err != nil {
 		return nil, err
 	}
+	var st *store.Store
+	if cfg.StateDir != "" {
+		st, err = store.Open(filepath.Join(cfg.StateDir, "state.sqlite"))
+		if err != nil {
+			return nil, err
+		}
+	}
 	localPl, err := darwin.NewPlayer("mac-local", "Mac Local Speaker")
 	if err != nil {
+		if st != nil {
+			_ = st.Close()
+		}
 		return nil, err
 	}
 	srv := &Server{
@@ -61,6 +78,7 @@ func New(cfg config.Config, version string) (*Server, error) {
 		startedAt:   time.Now().UTC(),
 		streamKey:   key,
 		catalog:     library.NewCatalog(cfg),
+		store:       st,
 		streams:     make(map[string]string),
 		zones:       map[string]player.ZonePlayer{"mac-local": localPl},
 		localPlayer: localPl,
@@ -69,7 +87,7 @@ func New(cfg config.Config, version string) (*Server, error) {
 	return srv, nil
 }
 
-// Close stops local CoreAudio playback and frees native resources.
+// Close stops local CoreAudio playback and closes SQLite cleanly.
 func (s *Server) Close() {
 	s.mu.Lock()
 	lp := s.localPlayer
@@ -78,13 +96,18 @@ func (s *Server) Close() {
 	if lp != nil {
 		lp.Close()
 	}
+	if s.store != nil {
+		_ = s.store.Close()
+	}
 }
 
 // Catalog exposes the scanned local consumed-media catalog.
 func (s *Server) Catalog() *library.Catalog { return s.catalog }
 
-// RegisterZone registers a ZonePlayer (such as a Sonos room or test double)
-// under its normalized zone ID.
+// Store exposes the persistent SQLite WAL + bilingual FTS5 store.
+func (s *Server) Store() *store.Store { return s.store }
+
+// RegisterZone registers a ZonePlayer under its normalized zone ID.
 func (s *Server) RegisterZone(p player.ZonePlayer) {
 	if p == nil {
 		return
@@ -97,6 +120,42 @@ func (s *Server) RegisterZone(p player.ZonePlayer) {
 // ClipsDir returns the private scratch directory for extracted MCP audio clips.
 func (s *Server) ClipsDir() string {
 	return filepath.Join(s.cfg.StateDir, "clips")
+}
+
+// ScanAndPersist scans configured media roots and syncs metadata into SQLite.
+func (s *Server) ScanAndPersist() (int, error) {
+	n, err := s.catalog.Scan()
+	if err != nil {
+		return 0, err
+	}
+	if s.store != nil {
+		for _, item := range s.catalog.List() {
+			_ = s.store.UpsertMedia(item)
+		}
+	}
+	return n, nil
+}
+
+// SyncApplePodcasts performs a verified read-only snapshot sync from macOS
+// Apple Podcasts MTLibrary.sqlite into SQLite.
+func (s *Server) SyncApplePodcasts(dbPath string) (int, int, error) {
+	if s.store == nil {
+		return 0, 0, fmt.Errorf("store not initialized")
+	}
+	if dbPath == "" {
+		dbPath = apple.DefaultDBPath()
+	}
+	snap, err := apple.ReadSnapshot(dbPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, sub := range snap.Subscriptions {
+		_ = s.store.UpsertSubscription(sub)
+	}
+	for _, ep := range snap.Episodes {
+		_ = s.store.UpsertEpisode(ep)
+	}
+	return len(snap.Subscriptions), len(snap.Episodes), nil
 }
 
 // DiscoverSonos queries LAN Sonos S2 rooms via SSDP and ZoneGroupTopology and
@@ -214,8 +273,7 @@ func (s *Server) StreamToken(mediaID, absPath string) string {
 }
 
 // RegisterStream issues a deterministic read-only HMAC token for streaming a
-// local audio file over the LAN media server to Sonos speakers. Paths inside
-// user-configured excluded directories are rejected.
+// local audio file over the LAN media server to Sonos speakers.
 func (s *Server) RegisterStream(mediaID, path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -288,9 +346,7 @@ func (s *Server) ControlHandler() http.Handler {
 	})
 
 	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"zones": s.ZoneStatuses(r.Context()),
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"zones": s.ZoneStatuses(r.Context())})
 	})
 
 	mux.HandleFunc("GET /api/v1/zones", func(w http.ResponseWriter, r *http.Request) {
@@ -304,14 +360,11 @@ func (s *Server) ControlHandler() http.Handler {
 		q := r.URL.Query().Get("q")
 		st := r.URL.Query().Get("source_type")
 		items := s.catalog.Search(q, st, false, 100)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"count": len(items),
-			"items": items,
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"count": len(items), "items": items})
 	})
 
 	mux.HandleFunc("POST /api/v1/scan", func(w http.ResponseWriter, r *http.Request) {
-		n, err := s.catalog.Scan()
+		n, err := s.ScanAndPersist()
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -328,7 +381,174 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/rate", s.handleRate)
 	mux.HandleFunc("POST /api/v1/sleep", s.handleSleep)
 
+	mux.HandleFunc("POST /api/v1/subscribe", s.handleSubscribe)
+	mux.HandleFunc("POST /api/v1/import-opml", s.handleImportOPML)
+	mux.HandleFunc("POST /api/v1/sync-apple", s.handleSyncApple)
+	mux.HandleFunc("POST /api/v1/fetch-yt", s.handleFetchYT)
+	mux.HandleFunc("POST /api/v1/transcribe", s.handleTranscribe)
+
 	return loopbackGuard(mux)
+}
+
+func (s *Server) handleSubscribe(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("store not initialized"))
+		return
+	}
+	var req struct {
+		FeedURL string `json:"feed_url"`
+		Title   string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.FeedURL) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide feed_url"))
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	var author string
+	if ch, err := rss.FetchFeed(r.Context(), nil, req.FeedURL, 20); err == nil {
+		if title == "" {
+			title = ch.Title
+		}
+		author = ch.Author
+		for _, ep := range ch.Episodes {
+			_ = s.store.UpsertEpisode(store.Episode{
+				GUID:          ep.GUID,
+				FeedURL:       req.FeedURL,
+				ShowTitle:     title,
+				Title:         ep.Title,
+				EnclosureURL:  ep.EnclosureURL,
+				TranscriptURL: ep.TranscriptURL,
+				DurationSec:   ep.DurationSec,
+				Source:        "rss",
+			})
+		}
+	}
+	if title == "" {
+		title = req.FeedURL
+	}
+	sub := store.Subscription{FeedURL: req.FeedURL, Title: title, Author: author, Source: "local"}
+	if err := s.store.UpsertSubscription(sub); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sub)
+}
+
+func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("store not initialized"))
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Path) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide path"))
+		return
+	}
+	feeds, err := opml.ParseFile(req.Path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	for _, f := range feeds {
+		_ = s.store.UpsertSubscription(store.Subscription{
+			FeedURL: f.FeedURL,
+			Title:   f.Title,
+			Source:  "opml",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"imported": len(feeds)})
+}
+
+func (s *Server) handleSyncApple(w http.ResponseWriter, r *http.Request) {
+	subs, eps, err := s.SyncApplePodcasts("")
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"subscriptions": subs, "episodes": eps})
+}
+
+func (s *Server) handleFetchYT(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL     string `json:"url"`
+		DestDir string `json:"dest_dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide url"))
+		return
+	}
+	dest := req.DestDir
+	if dest == "" && len(s.cfg.LibraryRoots) > 0 {
+		dest = filepath.Join(s.cfg.LibraryRoots[0], "youtube")
+	}
+	res, err := youtube.Fetch(r.Context(), s.cfg, req.URL, dest)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	_, _ = s.ScanAndPersist()
+	if s.store != nil && len(res.Segments) > 0 {
+		for _, it := range s.catalog.List() {
+			if it.Path == res.AudioPath {
+				_ = s.store.ReplaceTranscriptSegments(it.ID, "youtube", res.Segments)
+				break
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeErr(w, http.StatusInternalServerError, fmt.Errorf("store not initialized"))
+		return
+	}
+	var req struct {
+		MediaID      string `json:"media_id"`
+		LanguageHint string `json:"language_hint"`
+		Force        bool   `json:"force"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MediaID == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide media_id"))
+		return
+	}
+	item, ok := s.catalog.Get(req.MediaID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("media_id %q not found", req.MediaID))
+		return
+	}
+	if !req.Force && !s.cfg.AllowsAutoTranscribe(item.SourceType) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("source_type %q requires explicit force=true consent for cloud transcription", item.SourceType))
+		return
+	}
+
+	day := time.Now().UTC().Format("2006-01-02")
+	used, _ := s.store.DailyTranscribedMinutes(day)
+	durMins := item.DurationSec / 60.0
+	if s.cfg.MaxTranscribeMinsPerDay > 0 && used+durMins > float64(s.cfg.MaxTranscribeMinsPerDay) {
+		writeErr(w, http.StatusTooManyRequests, fmt.Errorf("daily transcription cap (%d min) would be exceeded (used=%.1f, file=%.1f)", s.cfg.MaxTranscribeMinsPerDay, used, durMins))
+		return
+	}
+
+	apiKey, _, err := s.cfg.ResolveGeminiAPIKey()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	client := transcribe.NewGeminiClient(apiKey)
+	segs, err := client.TranscribeFile(r.Context(), item.Path, transcribe.Options{LanguageHint: req.LanguageHint})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	if err := s.store.ReplaceTranscriptSegments(item.ID, "gemini", segs); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	_ = s.store.RecordTranscribedMinutes(day, durMins)
+	writeJSON(w, http.StatusOK, map[string]any{"media_id": item.ID, "segments": len(segs), "source": "gemini"})
 }
 
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
@@ -400,6 +620,9 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	if err := p.Play(r.Context(), playURI, title, req.StartSec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
+	}
+	if s.store != nil && mediaID != "" {
+		_ = s.store.SaveBookmark(mediaID, req.StartSec)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "playing", "zone_id": p.ID(), "title": title})
 }

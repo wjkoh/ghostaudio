@@ -18,6 +18,7 @@ import (
 
 	"github.com/wjkoh/ghostaudio/internal/config"
 	"github.com/wjkoh/ghostaudio/internal/daemon"
+	"github.com/wjkoh/ghostaudio/internal/tui"
 )
 
 var version = "dev"
@@ -33,6 +34,12 @@ func main() {
 	case "version", "--version", "-v":
 		fmt.Printf("ghostaudio %s\n", version)
 		return
+	case "init":
+		err = runInit(os.Args[2:])
+	case "service":
+		err = runService(os.Args[2:])
+	case "tui":
+		err = runTUI(os.Args[2:])
 	case "serve":
 		err = runServe(os.Args[2:])
 	case "status":
@@ -57,6 +64,16 @@ func main() {
 		err = runRate(os.Args[2:])
 	case "sleep":
 		err = runSleep(os.Args[2:])
+	case "subscribe":
+		err = runSubscribe(os.Args[2:])
+	case "import-opml":
+		err = runImportOPML(os.Args[2:])
+	case "sync-apple":
+		err = runPost("/api/v1/sync-apple", nil, os.Args[2:])
+	case "fetch-yt":
+		err = runFetchYT(os.Args[2:])
+	case "transcribe":
+		err = runTranscribe(os.Args[2:])
 	case "doctor":
 		err = runDoctor(os.Args[2:])
 	case "-h", "--help", "help":
@@ -74,18 +91,120 @@ func main() {
 	}
 }
 
-func runServe(args []string) error {
+func runInit(args []string) error {
+	var cfgPath string
+	var force bool
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.StringVar(&cfgPath, "config", config.DefaultConfigPath(), "output config.yaml path")
+	fs.BoolVar(&force, "force", false, "overwrite existing config file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := config.WriteDefaultConfig(cfgPath, force); err != nil {
+		return err
+	}
+	fmt.Printf("Wrote default configuration to %s\n", cfgPath)
+	return nil
+}
+
+func runService(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: ghostaudio service <install|uninstall>")
+	}
+	home, _ := os.UserHomeDir()
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", "io.github.wjkoh.ghostaudio.plist")
+	switch args[0] {
+	case "install":
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+			return err
+		}
+		exePath := filepath.Join(home, "Applications", "GhostAudio.app", "Contents", "MacOS", "ghostaudio")
+		if _, err := os.Stat(exePath); err != nil {
+			if cur, curErr := os.Executable(); curErr == nil {
+				exePath = cur
+			}
+		}
+		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.wjkoh.ghostaudio</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>%s</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>%s/Library/Logs/ghostaudio.log</string>
+  <key>StandardErrorPath</key>
+  <string>%s/Library/Logs/ghostaudio.error.log</string>
+</dict>
+</plist>
+`, exePath, config.DefaultConfigPath(), home, home)
+		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("Installed LaunchAgent plist at %s\nLoad with: launchctl bootstrap gui/$(id -u) %s\n", plistPath, plistPath)
+		return nil
+	case "uninstall":
+		if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		fmt.Printf("Removed LaunchAgent plist %s\n", plistPath)
+		return nil
+	default:
+		return fmt.Errorf("unknown service subcommand %q (expected install or uninstall)", args[0])
+	}
+}
+
+func runTUI(args []string) error {
 	cfg := config.Default()
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return tui.Run(cfg.ControlAddr)
+}
+
+func runServe(args []string) error {
+	var cfgPath string
 	var libraryRoot string
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.StringVar(&cfgPath, "config", config.DefaultConfigPath(), "path to config.yaml")
+
+	// Pre-parse --config if supplied, then load defaults + YAML before applying CLI overrides.
+	cfg, err := config.LoadOrDefault(config.DefaultConfigPath())
+	if err != nil {
+		return err
+	}
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "loopback control and MCP listen address")
 	fs.StringVar(&cfg.MediaAddr, "media-addr", cfg.MediaAddr, "LAN read-only media streamer listen address (only bound when --sonos=true)")
 	fs.BoolVar(&cfg.SonosEnabled, "sonos", cfg.SonosEnabled, "enable Sonos S2 LAN discovery and tokenized HTTP media streamer")
+	fs.BoolVar(&cfg.ApplePodcastsSync, "apple-podcasts-sync", cfg.ApplePodcastsSync, "enable opt-in read-only Apple Podcasts MTLibrary.sqlite sync")
 	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "private chmod 700 state directory")
 	fs.StringVar(&libraryRoot, "library-root", "", "override primary audio library directory")
 	fs.StringVar(&cfg.GeminiKeyFile, "gemini-key-file", cfg.GeminiKeyFile, "optional path to Gemini API key file (GEMINI_API_KEY takes precedence)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if cfgPath != "" && cfgPath != config.DefaultConfigPath() {
+		loaded, err := config.LoadOrDefault(cfgPath)
+		if err != nil {
+			return err
+		}
+		cfg = loaded
+		// Re-apply explicit CLI flags over loaded YAML.
+		_ = fs.Parse(args)
 	}
 	if libraryRoot != "" {
 		cfg.LibraryRoots = []string{libraryRoot}
@@ -97,8 +216,15 @@ func runServe(args []string) error {
 	}
 	defer srv.Close()
 
-	if n, err := srv.Catalog().Scan(); err == nil {
+	if n, err := srv.ScanAndPersist(); err == nil {
 		fmt.Fprintf(os.Stderr, "ghostaudio: indexed %d media files\n", n)
+	}
+	if cfg.ApplePodcastsSync {
+		if subs, eps, err := srv.SyncApplePodcasts(""); err == nil {
+			fmt.Fprintf(os.Stderr, "ghostaudio: synced %d Apple Podcasts shows and %d recent episodes\n", subs, eps)
+		} else {
+			fmt.Fprintf(os.Stderr, "ghostaudio: Apple Podcasts sync skipped: %v\n", err)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -274,6 +400,74 @@ func runSleep(args []string) error {
 	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/sleep", map[string]any{"zone_id": zoneID, "minutes": mins})
 }
 
+func runSubscribe(args []string) error {
+	cfg := config.Default()
+	var title string
+	fs := flag.NewFlagSet("subscribe", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&title, "title", "", "optional show title")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio subscribe <feed-url>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/subscribe", map[string]any{"feed_url": fs.Arg(0), "title": title})
+}
+
+func runImportOPML(args []string) error {
+	cfg := config.Default()
+	fs := flag.NewFlagSet("import-opml", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio import-opml <file.opml>")
+	}
+	abs, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/import-opml", map[string]any{"path": abs})
+}
+
+func runFetchYT(args []string) error {
+	cfg := config.Default()
+	var dest string
+	fs := flag.NewFlagSet("fetch-yt", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&dest, "dest", "", "optional destination directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio fetch-yt <youtube-url>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/fetch-yt", map[string]any{"url": fs.Arg(0), "dest_dir": dest})
+}
+
+func runTranscribe(args []string) error {
+	cfg := config.Default()
+	var lang string
+	var force bool
+	fs := flag.NewFlagSet("transcribe", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&lang, "lang", "", "optional primary language hint (e.g. en, ko)")
+	fs.BoolVar(&force, "force", false, "consent to cloud transcription for local music or audiobook files")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio transcribe [--force] [--lang ko] <media-id>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/transcribe", map[string]any{
+		"media_id":      fs.Arg(0),
+		"language_hint": lang,
+		"force":         force,
+	})
+}
+
 func runGet(endpoint string, args []string) error {
 	cfg := config.Default()
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
@@ -310,7 +504,7 @@ func doRequest(method, addr, endpoint string, payload any) error {
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Minute}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect to daemon at %s: %w", addr, err)
@@ -328,7 +522,10 @@ func doRequest(method, addr, endpoint string, payload any) error {
 }
 
 func runDoctor(args []string) error {
-	cfg := config.Default()
+	cfg, err := config.LoadOrDefault(config.DefaultConfigPath())
+	if err != nil {
+		cfg = config.Default()
+	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.StringVar(&cfg.GeminiKeyFile, "gemini-key-file", cfg.GeminiKeyFile, "optional path to Gemini API key file")
 	if err := fs.Parse(args); err != nil {
@@ -377,16 +574,19 @@ func printUsage() {
 
 Usage:
   ghostaudio version                         Print version
+  ghostaudio init [--force]                  Generate default ~/.config/ghostaudio/config.yaml
+  ghostaudio service <install|uninstall>     Install or remove macOS LaunchAgent plist
   ghostaudio serve [flags]                   Start loopback control + MCP + optional Sonos LAN daemon
-  ghostaudio status                          Show active status across all zones
-  ghostaudio zones                           List macOS CoreAudio devices and Sonos zones
-  ghostaudio scan                            Rescan configured audio library roots
-  ghostaudio play [--zone ID] <path|--media-id ID>  Play audio on mac-local or a Sonos zone
-  ghostaudio pause|resume|stop [--zone ID]   Control active playback
-  ghostaudio seek [--zone ID] <seconds>      Seek to timestamp in seconds
-  ghostaudio vol [--zone ID] <0-100>         Set room volume within safety cap
-  ghostaudio rate [--zone ID] <0.5-2.0>      Set pitch-preserved playback speed on mac-local
-  ghostaudio sleep [--zone ID] <minutes>     Set sleep timer (0 cancels)
+  ghostaudio tui                             Launch interactive Bubble Tea TUI client
+  ghostaudio status|zones|scan               Inspect active zones or rescan media roots
+  ghostaudio play [--zone ID] <path|--media-id ID>
+  ghostaudio pause|resume|stop [--zone ID]
+  ghostaudio seek|vol|rate|sleep [--zone ID] <value>
+  ghostaudio subscribe <feed-url>            Follow a podcast RSS feed in the daemon
+  ghostaudio import-opml <file.opml>         Import podcast subscriptions with zero TCC prompts
+  ghostaudio sync-apple                      Run opt-in read-only Apple Podcasts snapshot sync
+  ghostaudio fetch-yt <youtube-url>          Download native M4A audio, chapters, and captions
+  ghostaudio transcribe [--force] <media-id> Transcribe via Gemini Transcribe 1
   ghostaudio doctor                          Verify media roots and optional integrations
 `)
 }

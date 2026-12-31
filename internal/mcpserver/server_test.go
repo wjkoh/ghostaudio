@@ -14,14 +14,18 @@ import (
 	"github.com/wjkoh/ghostaudio/internal/api"
 	"github.com/wjkoh/ghostaudio/internal/config"
 	"github.com/wjkoh/ghostaudio/internal/library"
+	"github.com/wjkoh/ghostaudio/internal/store"
+	"github.com/wjkoh/ghostaudio/internal/transcribe"
 )
 
 type fakeProvider struct {
 	cat      *library.Catalog
+	st       *store.Store
 	clipsDir string
 }
 
 func (f *fakeProvider) Catalog() *library.Catalog { return f.cat }
+func (f *fakeProvider) Store() *store.Store       { return f.st }
 func (f *fakeProvider) ZoneStatuses(_ context.Context) []api.ZoneStatus {
 	return []api.ZoneStatus{{ZoneID: "mac-local", Name: "Mac Local Speaker", Kind: "darwin", State: "STOPPED", Volume: 70, Rate: 1.0}}
 }
@@ -59,13 +63,13 @@ func writeTestWAV(t *testing.T, path string, sec float64) {
 	}
 }
 
-func TestStreamableHTTPMCPReadOnlyAndClipExtraction(t *testing.T) {
+func TestStreamableHTTPMCPFullReadOnlySurfaceAndTranscriptClip(t *testing.T) {
 	tmp := t.TempDir()
 	libDir := filepath.Join(tmp, "music")
 	if err := os.MkdirAll(libDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeTestWAV(t, filepath.Join(libDir, "ambient_test.wav"), 3.0)
+	writeTestWAV(t, filepath.Join(libDir, "ambient_test.wav"), 4.0)
 
 	cfg := config.Default()
 	cfg.LibraryRoots = []string{libDir}
@@ -75,7 +79,19 @@ func TestStreamableHTTPMCPReadOnlyAndClipExtraction(t *testing.T) {
 	}
 	mediaID := cat.List()[0].ID
 
-	prov := &fakeProvider{cat: cat, clipsDir: filepath.Join(tmp, "clips")}
+	st, err := store.Open(filepath.Join(tmp, "state.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.ReplaceTranscriptSegments(mediaID, "ttml", []transcribe.Segment{
+		{StartSec: 1.0, EndSec: 2.2, Speaker: "Host", Text: "CoreAudio lock-free ring buffers prevent dropouts."},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &fakeProvider{cat: cat, st: st, clipsDir: filepath.Join(tmp, "clips")}
 	httpSrv := httptest.NewServer(NewHandler("0.1.0-test", prov))
 	defer httpSrv.Close()
 
@@ -95,7 +111,12 @@ func TestStreamableHTTPMCPReadOnlyAndClipExtraction(t *testing.T) {
 	for _, tool := range toolsRes.Tools {
 		toolNames[tool.Name] = true
 	}
-	for _, expected := range []string{"get_status", "list_zones", "search_library", "get_media_details", "extract_clip"} {
+	for _, expected := range []string{
+		"get_status", "list_zones", "search_library", "get_media_details",
+		"get_recent_podcasts", "search_podcasts", "list_episodes",
+		"search_transcripts", "get_transcript_context",
+		"extract_clip", "extract_clip_by_transcript",
+	} {
 		if !toolNames[expected] {
 			t.Fatalf("missing expected MCP tool %q in %v", expected, toolNames)
 		}
@@ -106,25 +127,21 @@ func TestStreamableHTTPMCPReadOnlyAndClipExtraction(t *testing.T) {
 		}
 	}
 
-	// Extract a 1-second inline M4A clip over Streamable HTTP MCP.
-	clipRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name: "extract_clip",
+	// Search transcripts -> extract clip by transcript with inline AudioContent.
+	trClipRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "extract_clip_by_transcript",
 		Arguments: map[string]any{
-			"media_id":       mediaID,
-			"start_sec":      0.5,
-			"end_sec":        1.5,
+			"query":          "ring buffers",
+			"pad_sec":        0.5,
 			"format":         "m4a",
 			"include_inline": true,
 		},
 	})
-	if err != nil {
-		t.Fatalf("CallTool(extract_clip) failed: %v", err)
-	}
-	if clipRes.IsError {
-		t.Fatalf("extract_clip returned error result: %+v", clipRes)
+	if err != nil || trClipRes.IsError {
+		t.Fatalf("extract_clip_by_transcript failed: res=%+v err=%v", trClipRes, err)
 	}
 	var gotAudio bool
-	for _, c := range clipRes.Content {
+	for _, c := range trClipRes.Content {
 		if ac, ok := c.(*mcp.AudioContent); ok && ac.MIMEType == "audio/mp4" && len(ac.Data) > 0 {
 			gotAudio = true
 		}

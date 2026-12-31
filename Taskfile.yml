@@ -9,34 +9,34 @@ tasks:
   test:unit:
     desc: Run go vet and race-enabled unit and macOS codec tests
     cmds:
-      - go vet ./...
-      - go test -race -count=1 ./internal/...
+      - go vet -tags sqlite_fts5 ./...
+      - go test -tags sqlite_fts5 -race -count=1 ./internal/...
 
   test:integration:
     desc: Run multi-component integration tests (mock Sonos, LAN range server, MCP security)
     cmds:
-      - go test -race -count=1 ./tests/integration/...
+      - go test -tags sqlite_fts5 -race -count=1 ./tests/integration/...
 
   test:e2e:
     desc: Run full compiled binary subprocess E2E tests (CLI verbs, serve, MCP clip slicing)
     cmds:
-      - go test -race -count=1 ./tests/e2e/...
+      - go test -tags sqlite_fts5 -race -count=1 ./tests/e2e/...
 
   test:live:
     desc: Run opt-in live hardware acceptance tests (CoreAudio, LAN Sonos discovery, Apple Podcasts TCC)
     cmds:
-      - go test -v -tags=live -count=1 ./tests/live/...
+      - go test -v -tags "sqlite_fts5 live" -count=1 ./tests/live/...
 
   test:
     desc: Run vet plus unit, integration, and E2E test layers
     deps: [test:unit, test:integration, test:e2e]
 
   build:
-    desc: Build macOS-native ghostaudio binary with CGO enabled
+    desc: Build macOS-native ghostaudio binary with CGO and SQLite FTS5 enabled
     deps: [test]
     cmds:
       - mkdir -p bin
-      - CGO_ENABLED=1 go build -trimpath -ldflags="-s -w -X main.version=0.1.0" -o ./bin/ghostaudio ./cmd/ghostaudio
+      - CGO_ENABLED=1 go build -tags sqlite_fts5 -trimpath -ldflags="-s -w -X main.version=0.2.0" -o ./bin/ghostaudio ./cmd/ghostaudio
 
   fmt:
     desc: Format Go source files

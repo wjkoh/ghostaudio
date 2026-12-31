@@ -38,14 +38,15 @@
     packages = forEachSupportedSystem ({pkgs, ...}: {
       default = pkgs.buildGoModule {
         pname = "ghostaudio";
-        version = "0.1.0";
+        version = "0.2.0";
         src = ./.;
-        vendorHash = "sha256-c/GwMk0biLP+wvLZIEvJvolhJ0DN33mAySPwAd5p73I=";
+        vendorHash = "sha256-14kCoxYVnVE97+b2+eJAh0dwrrdsw8pjSX72kTvaKPE=";
         env = {
           CGO_ENABLED = "1";
         };
+        tags = ["sqlite_fts5"];
         subPackages = ["cmd/ghostaudio"];
-        ldflags = ["-s" "-w" "-X main.version=0.1.0"];
+        ldflags = ["-s" "-w" "-X main.version=0.2.0"];
       };
 
       # GC-rooted helper profile built outside GhostAudio.app so codesign stays

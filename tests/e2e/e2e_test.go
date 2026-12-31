@@ -75,17 +75,24 @@ func TestBinarySubprocessCLIServeAndMCPE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	buildCmd := exec.Command("go", "build", "-ldflags=-X main.version=0.1.0-e2e", "-o", binPath, "./cmd/ghostaudio")
+	buildCmd := exec.Command("go", "build", "-tags", "sqlite_fts5", "-ldflags=-X main.version=0.2.0-e2e", "-o", binPath, "./cmd/ghostaudio")
 	buildCmd.Dir = repoRoot
 	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=1")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build ghostaudio failed: %v\n%s", err, string(out))
 	}
 
-	// 1. CLI version check.
+	// 1. CLI version and init checks.
 	verOut, err := exec.Command(binPath, "version").CombinedOutput()
-	if err != nil || !strings.Contains(string(verOut), "0.1.0-e2e") {
+	if err != nil || !strings.Contains(string(verOut), "0.2.0-e2e") {
 		t.Fatalf("ghostaudio version = %q, err=%v", string(verOut), err)
+	}
+	cfgPath := filepath.Join(tmp, "config.yaml")
+	if out, err := exec.Command(binPath, "init", "--config", cfgPath).CombinedOutput(); err != nil {
+		t.Fatalf("ghostaudio init failed: %v\n%s", err, string(out))
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected init config at %s: %v", cfgPath, err)
 	}
 
 	// 2. Prepare temp library with one synthetic WAV track.
