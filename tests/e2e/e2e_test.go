@@ -102,6 +102,7 @@ func TestBinarySubprocessCLIServeAndMCPE2E(t *testing.T) {
 
 	ctrlAddr := freeLoopbackAddr(t)
 	serveCmd := exec.Command(binPath, "serve",
+		"--config", cfgPath,
 		"--sonos=false",
 		"--control-addr", ctrlAddr,
 		"--state-dir", stateDir,

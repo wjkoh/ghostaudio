@@ -119,24 +119,55 @@ func readSnapshotOnce(dbPath string) (Snapshot, error) {
 	}
 	_ = subRows.Close()
 
-	// 2. Read played or in-progress episodes from ZMTEPISODE joined with ZMTPODCAST.
-	epRows, err := db.Query(`
+	// 2. Inspect ZMTEPISODE columns dynamically across macOS versions (14, 15, 26+)
+	// because Apple renames enclosure URL columns (e.g. ZENCLOSUREURL -> ZASSETURL).
+	epCols := tableColumns(db, "ZMTEPISODE")
+	pickCol := func(candidates ...string) string {
+		for _, c := range candidates {
+			if epCols[c] {
+				return "COALESCE(e." + c + ", '')"
+			}
+		}
+		return "''"
+	}
+	pickNumCol := func(candidates ...string) string {
+		for _, c := range candidates {
+			if epCols[c] {
+				return "COALESCE(e." + c + ", 0)"
+			}
+		}
+		return "0"
+	}
+
+	uuidExpr := pickCol("ZUUID", "ZGUID")
+	if uuidExpr == "''" {
+		uuidExpr = "CAST(e.Z_PK AS TEXT)"
+	}
+	enclosureExpr := pickCol("ZENCLOSUREURL", "ZASSETURL", "ZWEBPAGEURL")
+	durExpr := pickNumCol("ZDURATION")
+	playheadExpr := pickNumCol("ZPLAYHEAD")
+	playCountExpr := pickNumCol("ZPLAYCOUNT")
+	lastPlayedExpr := pickNumCol("ZLASTDATEPLAYED")
+
+	epQuery := fmt.Sprintf(`
 		SELECT
-			COALESCE(e.ZUUID, CAST(e.Z_PK AS TEXT)),
+			%s,
 			COALESCE(p.ZFEEDURL, ''),
 			COALESCE(p.ZTITLE, ''),
 			COALESCE(e.ZTITLE, ''),
-			COALESCE(e.ZENCLOSUREURL, ''),
-			COALESCE(e.ZDURATION, 0),
-			COALESCE(e.ZPLAYHEAD, 0),
-			COALESCE(e.ZPLAYCOUNT, 0),
-			COALESCE(e.ZLASTDATEPLAYED, 0)
+			%s,
+			%s,
+			%s,
+			%s,
+			%s
 		FROM ZMTEPISODE e
 		LEFT JOIN ZMTPODCAST p ON e.ZPODCAST = p.Z_PK
-		WHERE e.ZLASTDATEPLAYED IS NOT NULL OR COALESCE(e.ZPLAYHEAD, 0) > 0
-		ORDER BY COALESCE(e.ZLASTDATEPLAYED, 0) DESC
+		WHERE %s > 0 OR %s > 0
+		ORDER BY %s DESC
 		LIMIT 200
-	`)
+	`, uuidExpr, enclosureExpr, durExpr, playheadExpr, playCountExpr, lastPlayedExpr, lastPlayedExpr, playheadExpr, lastPlayedExpr)
+
+	epRows, err := db.Query(epQuery)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("query ZMTEPISODE: %w", err)
 	}
@@ -154,6 +185,26 @@ func readSnapshotOnce(dbPath string) (Snapshot, error) {
 	}
 	_ = epRows.Close()
 	return snap, nil
+}
+
+func tableColumns(db *sql.DB, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+			cols[strings.ToUpper(name)] = true
+		}
+	}
+	return cols
 }
 
 func copyFile(src, dst string) error {

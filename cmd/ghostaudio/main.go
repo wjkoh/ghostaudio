@@ -232,8 +232,22 @@ func runServe(args []string) error {
 
 	if cfg.SonosEnabled {
 		go func() {
-			if n, err := srv.DiscoverSonos(ctx); err == nil && n > 0 {
-				fmt.Fprintf(os.Stderr, "ghostaudio: discovered %d Sonos zone(s)\n", n)
+			for attempt, wait := range []time.Duration{0, 10 * time.Second, 30 * time.Second} {
+				if wait > 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(wait):
+					}
+				}
+				n, err := srv.DiscoverSonos(ctx)
+				if n > 0 {
+					fmt.Fprintf(os.Stderr, "ghostaudio: discovered %d Sonos zone(s)\n", n)
+					return
+				}
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "ghostaudio: Sonos discovery attempt %d failed: %v\n", attempt+1, err)
+				}
 			}
 		}()
 	}

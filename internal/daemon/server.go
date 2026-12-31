@@ -158,14 +158,38 @@ func (s *Server) SyncApplePodcasts(dbPath string) (int, int, error) {
 	return len(snap.Subscriptions), len(snap.Episodes), nil
 }
 
-// DiscoverSonos queries LAN Sonos S2 rooms via SSDP and ZoneGroupTopology and
-// registers each discovered speaker as a controllable zone.
+// DiscoverSonos queries LAN Sonos S2 rooms via SSDP multicast and falls back to
+// configured static SonosHosts (via TCP port 1400 GetZoneGroupState) if SSDP
+// returns no rooms.
 func (s *Server) DiscoverSonos(ctx context.Context) (int, error) {
 	if !s.cfg.SonosEnabled {
 		return 0, nil
 	}
 	client := sonos.NewClient()
 	members, err := client.Discover(ctx, 2*time.Second)
+	if len(members) == 0 && len(s.cfg.SonosHosts) > 0 {
+		for _, host := range s.cfg.SonosHosts {
+			h := strings.TrimSpace(host)
+			if h == "" {
+				continue
+			}
+			base := h
+			if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+				if !strings.Contains(base, ":") {
+					base = "http://" + base + ":1400"
+				} else {
+					base = "http://" + base
+				}
+			}
+			if found, seedErr := client.GetZoneGroupState(ctx, base); seedErr == nil && len(found) > 0 {
+				members = found
+				err = nil
+				break
+			} else if seedErr != nil {
+				err = seedErr
+			}
+		}
+	}
 	if err != nil || len(members) == 0 {
 		return 0, err
 	}
@@ -384,6 +408,7 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/subscribe", s.handleSubscribe)
 	mux.HandleFunc("POST /api/v1/import-opml", s.handleImportOPML)
 	mux.HandleFunc("POST /api/v1/sync-apple", s.handleSyncApple)
+	mux.HandleFunc("POST /api/v1/discover-sonos", s.handleDiscoverSonos)
 	mux.HandleFunc("POST /api/v1/fetch-yt", s.handleFetchYT)
 	mux.HandleFunc("POST /api/v1/transcribe", s.handleTranscribe)
 
@@ -468,6 +493,15 @@ func (s *Server) handleSyncApple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"subscriptions": subs, "episodes": eps})
+}
+
+func (s *Server) handleDiscoverSonos(w http.ResponseWriter, r *http.Request) {
+	n, err := s.DiscoverSonos(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"discovered": n})
 }
 
 func (s *Server) handleFetchYT(w http.ResponseWriter, r *http.Request) {

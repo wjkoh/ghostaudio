@@ -34,6 +34,7 @@ type Config struct {
 	ControlAddr             string                `yaml:"control_addr" json:"control_addr"`
 	MediaAddr               string                `yaml:"media_addr" json:"media_addr"`
 	SonosEnabled            bool                  `yaml:"sonos_enabled" json:"sonos_enabled"`
+	SonosHosts              []string              `yaml:"sonos_hosts,omitempty" json:"sonos_hosts,omitempty"`
 	ApplePodcastsSync       bool                  `yaml:"apple_podcasts_sync" json:"apple_podcasts_sync"`
 	StateDir                string                `yaml:"state_dir" json:"state_dir"`
 	HelpersBinDir           string                `yaml:"helpers_bin_dir,omitempty" json:"helpers_bin_dir,omitempty"`

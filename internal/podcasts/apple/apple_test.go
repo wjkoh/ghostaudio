@@ -55,3 +55,29 @@ func TestSyntheticMTLibrarySnapshotAndTTMLParser(t *testing.T) {
 		t.Fatalf("unexpected TTML segments: %+v", segs)
 	}
 }
+
+func TestReadSnapshotWithoutZEnclosureURLColumn(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "MTLibrary.sqlite")
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE ZMTPODCAST (Z_PK INTEGER PRIMARY KEY, ZTITLE TEXT, ZAUTHOR TEXT, ZFEEDURL TEXT);
+		CREATE TABLE ZMTEPISODE (Z_PK INTEGER PRIMARY KEY, ZUUID TEXT, ZPODCAST INTEGER, ZTITLE TEXT, ZASSETURL TEXT, ZDURATION REAL, ZPLAYHEAD REAL, ZPLAYCOUNT INTEGER, ZLASTDATEPLAYED REAL);
+		INSERT INTO ZMTPODCAST VALUES (1, 'Modern Show', 'Bob', 'https://example.com/modern.xml');
+		INSERT INTO ZMTEPISODE VALUES (20, 'uuid-20', 1, 'Episode 20', 'https://example.com/ep20.mp3', 1800, 120, 1, 788918400);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	snap, err := ReadSnapshot(dbPath)
+	if err != nil {
+		t.Fatalf("ReadSnapshot without ZENCLOSUREURL failed: %v", err)
+	}
+	if len(snap.Episodes) != 1 || snap.Episodes[0].EnclosureURL != "https://example.com/ep20.mp3" {
+		t.Fatalf("unexpected episodes: %+v", snap.Episodes)
+	}
+}
