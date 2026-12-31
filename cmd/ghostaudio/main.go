@@ -18,6 +18,9 @@ import (
 
 	"github.com/wjkoh/ghostaudio/internal/config"
 	"github.com/wjkoh/ghostaudio/internal/daemon"
+	"github.com/wjkoh/ghostaudio/internal/library"
+	"github.com/wjkoh/ghostaudio/internal/store"
+	"github.com/wjkoh/ghostaudio/internal/transcribe"
 	"github.com/wjkoh/ghostaudio/internal/tui"
 )
 
@@ -452,24 +455,82 @@ func runFetchYT(args []string) error {
 }
 
 func runTranscribe(args []string) error {
-	cfg := config.Default()
+	cfgPath := config.DefaultConfigPath()
+	cfg, err := config.LoadOrDefault(cfgPath)
+	if err != nil {
+		cfg = config.Default()
+	}
 	var lang string
-	var force bool
+	var force, local bool
 	fs := flag.NewFlagSet("transcribe", flag.ContinueOnError)
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&cfgPath, "config", cfgPath, "config path (used with --local)")
+	fs.StringVar(&cfg.GeminiKeyFile, "gemini-key-file", cfg.GeminiKeyFile, "Gemini API key file (used with --local)")
 	fs.StringVar(&lang, "lang", "", "optional primary language hint (e.g. en, ko)")
-	fs.BoolVar(&force, "force", false, "consent to cloud transcription for local music or audiobook files")
+	fs.BoolVar(&force, "force", false, "consent to cloud transcription for local music files")
+	fs.BoolVar(&local, "local", false, "transcribe directly into local SQLite state without calling the daemon")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: ghostaudio transcribe [--force] [--lang ko] <media-id>")
+		return fmt.Errorf("usage: ghostaudio transcribe [--local] [--force] [--lang ko] <media-id>")
 	}
-	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/transcribe", map[string]any{
-		"media_id":      fs.Arg(0),
-		"language_hint": lang,
-		"force":         force,
-	})
+	mediaID := fs.Arg(0)
+	if !local {
+		return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/transcribe", map[string]any{
+			"media_id":      mediaID,
+			"language_hint": lang,
+			"force":         force,
+		})
+	}
+
+	if loaded, err := config.LoadOrDefault(cfgPath); err == nil {
+		if cfg.GeminiKeyFile != "" {
+			loaded.GeminiKeyFile = cfg.GeminiKeyFile
+		}
+		cfg = loaded
+	}
+	cat := library.NewCatalog(cfg)
+	if _, err := cat.Scan(); err != nil {
+		return err
+	}
+	item, ok := cat.Get(mediaID)
+	if !ok {
+		return fmt.Errorf("media_id %q not found", mediaID)
+	}
+	if !force && !cfg.AllowsAutoTranscribe(item.SourceType) {
+		return fmt.Errorf("source_type %q requires --force consent for cloud transcription", item.SourceType)
+	}
+	apiKey, _, err := cfg.ResolveGeminiAPIKey()
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(cfg.StateDir, "state.sqlite"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	_ = st.UpsertMedia(item)
+
+	day := time.Now().UTC().Format("2006-01-02")
+	used, _ := st.DailyTranscribedMinutes(day)
+	durMins := item.DurationSec / 60.0
+	if !force && cfg.MaxTranscribeMinsPerDay > 0 && used+durMins > float64(cfg.MaxTranscribeMinsPerDay) {
+		return fmt.Errorf("daily transcription cap (%d min) would be exceeded (used=%.1f, file=%.1f)", cfg.MaxTranscribeMinsPerDay, used, durMins)
+	}
+
+	client := transcribe.NewGeminiClient(apiKey)
+	segs, err := client.TranscribeFile(context.Background(), item.Path, transcribe.Options{LanguageHint: lang})
+	if err != nil {
+		return err
+	}
+	if err := st.ReplaceTranscriptSegments(item.ID, "gemini", segs); err != nil {
+		return err
+	}
+	_ = st.RecordTranscribedMinutes(day, durMins)
+	out, _ := json.Marshal(map[string]any{"media_id": item.ID, "title": item.Title, "segments": len(segs), "source": "gemini"})
+	fmt.Println(string(out))
+	return nil
 }
 
 func runGet(endpoint string, args []string) error {
@@ -508,7 +569,7 @@ func doRequest(method, addr, endpoint string, payload any) error {
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := &http.Client{Timeout: 15 * time.Minute}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("connect to daemon at %s: %w", addr, err)

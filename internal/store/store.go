@@ -606,6 +606,25 @@ func (s *Store) TranscriptWindow(mediaID string, centerSec, windowSec float64) (
 	return out, rows.Err()
 }
 
+// TranscriptStatuses returns a map of media_id -> transcript_status for all
+// persisted media items that already have transcripts indexed.
+func (s *Store) TranscriptStatuses() (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT id, transcript_status FROM media_items WHERE transcript_status != '' AND transcript_status != 'none'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var id, st string
+		if err := rows.Scan(&id, &st); err != nil {
+			return nil, err
+		}
+		out[id] = st
+	}
+	return out, rows.Err()
+}
+
 // DailyTranscribedMinutes returns how many audio minutes have been sent to
 // cloud transcription on dayUTC (YYYY-MM-DD).
 func (s *Store) DailyTranscribedMinutes(dayUTC string) (float64, error) {

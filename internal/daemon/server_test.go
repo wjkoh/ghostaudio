@@ -136,3 +136,20 @@ func TestMediaRangeStreamingHMACPersistenceAndExcludedRoots(t *testing.T) {
 		t.Fatalf("unknown token = %d, want 404", badRec.Code)
 	}
 }
+
+func TestChapterAtPosition(t *testing.T) {
+	chapters := []api.Chapter{
+		{Index: 1, Title: "Ch 1", StartSec: 0, EndSec: 154},
+		{Index: 2, Title: "Ch 2", StartSec: 154, EndSec: 748},
+		{Index: 3, Title: "Ch 3", StartSec: 748, EndSec: 980},
+	}
+	if got := chapterAtPosition(chapters, 52); got != "Ch 1" {
+		t.Fatalf("chapterAtPosition(52) = %q, want Ch 1", got)
+	}
+	if got := chapterAtPosition(chapters, 200); got != "Ch 2" {
+		t.Fatalf("chapterAtPosition(200) = %q, want Ch 2", got)
+	}
+	if got := chapterAtPosition(chapters, 990); got != "Ch 3" {
+		t.Fatalf("chapterAtPosition(990) = %q, want Ch 3", got)
+	}
+}

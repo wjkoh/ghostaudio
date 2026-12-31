@@ -31,7 +31,7 @@ direnv exec . task build
 * Loopback control routes validate `Host` and reject cross-origin `Origin` headers.
 * LAN media streaming binds only when `--sonos=true` and serves strictly HMAC-tokenized media files.
 * User-configured `excluded_roots` are blocked from scanning and LAN streaming.
-* Cloud transcription defaults strictly to public `podcast` and `youtube` sources; local files never upload without explicit user consent.
+* Cloud transcription defaults to spoken-word `podcast`, `youtube`, and `audiobook` sources; local `music` and `master` files never upload without explicit `--force` consent.
 
 ## License
 

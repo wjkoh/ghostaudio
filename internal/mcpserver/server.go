@@ -213,6 +213,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		}
 		mediaID := in.MediaID
 		centerSec := in.CenterSec
+		var zoneTitle, zoneChapter string
 		if in.ZoneID != "" && (mediaID == "" || centerSec == 0) {
 			for _, z := range provider.ZoneStatuses(ctx) {
 				if strings.EqualFold(z.ZoneID, in.ZoneID) {
@@ -222,12 +223,27 @@ func NewHandler(version string, provider Provider) http.Handler {
 					if centerSec == 0 {
 						centerSec = z.PositionSec
 					}
+					zoneTitle = z.Title
+					zoneChapter = z.Chapter
 					break
 				}
 			}
 		}
 		if mediaID == "" {
 			return nil, nil, fmt.Errorf("provide media_id or an active zone_id")
+		}
+		if item, ok := provider.Catalog().Get(mediaID); ok {
+			if zoneTitle == "" {
+				zoneTitle = item.Title
+			}
+			if zoneChapter == "" {
+				for _, ch := range item.Chapters {
+					if centerSec >= ch.StartSec && (ch.EndSec <= ch.StartSec || centerSec < ch.EndSec) {
+						zoneChapter = ch.Title
+						break
+					}
+				}
+			}
 		}
 		winSec := in.WindowSec
 		if winSec <= 0 {
@@ -237,12 +253,19 @@ func NewHandler(version string, provider Provider) http.Handler {
 		if err != nil {
 			return nil, nil, err
 		}
-		return nil, map[string]any{
+		resp := map[string]any{
 			"media_id":   mediaID,
 			"center_sec": centerSec,
 			"window_sec": winSec,
 			"segments":   segs,
-		}, nil
+		}
+		if zoneTitle != "" {
+			resp["title"] = zoneTitle
+		}
+		if zoneChapter != "" {
+			resp["chapter"] = zoneChapter
+		}
+		return nil, resp, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{

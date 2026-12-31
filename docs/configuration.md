@@ -19,6 +19,7 @@ excluded_roots: []
 auto_transcribe_sources:
   - "podcast"
   - "youtube"
+  - "audiobook"
 gemini_key_file: ""
 max_transcribe_minutes_per_day: 240
 zone_policies:

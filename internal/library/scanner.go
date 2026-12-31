@@ -150,6 +150,19 @@ func (c *Catalog) Get(id string) (api.MediaItem, bool) {
 	return item, ok
 }
 
+// SetTranscriptStatus updates the cached transcript_status for a catalog item.
+func (c *Catalog) SetTranscriptStatus(id, status string) {
+	if id == "" || status == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if item, ok := c.items[id]; ok {
+		item.TranscriptStatus = status
+		c.items[id] = item
+	}
+}
+
 // List returns all cataloged media items sorted by title.
 func (c *Catalog) List() []api.MediaItem {
 	c.mu.RLock()

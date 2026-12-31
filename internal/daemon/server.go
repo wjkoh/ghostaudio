@@ -47,7 +47,14 @@ type Server struct {
 	mu          sync.RWMutex
 	streams     map[string]string // deterministic HMAC token -> validated absolute audio file path
 	zones       map[string]player.ZonePlayer
+	activeMedia map[string]activeZoneMedia // zone_id -> active catalog media metadata
 	localPlayer *darwin.Player
+}
+
+type activeZoneMedia struct {
+	MediaID string
+	Title   string
+	Artist  string
 }
 
 // New creates a daemon Server initialized with a persistent SQLite WAL database
@@ -80,6 +87,7 @@ func New(cfg config.Config, version string) (*Server, error) {
 		store:       st,
 		streams:     make(map[string]string),
 		zones:       map[string]player.ZonePlayer{"mac-local": localPl},
+		activeMedia: make(map[string]activeZoneMedia),
 		localPlayer: localPl,
 	}
 	srv.mcpHandler = mcpserver.NewHandler(version, srv)
@@ -130,6 +138,11 @@ func (s *Server) ScanAndPersist() (int, error) {
 	if s.store != nil {
 		for _, item := range s.catalog.List() {
 			_ = s.store.UpsertMedia(item)
+		}
+		if statuses, err := s.store.TranscriptStatuses(); err == nil {
+			for id, st := range statuses {
+				s.catalog.SetTranscriptStatus(id, st)
+			}
 		}
 	}
 	return n, nil
@@ -218,6 +231,10 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 	for _, p := range s.zones {
 		players = append(players, p)
 	}
+	activeCopy := make(map[string]activeZoneMedia, len(s.activeMedia))
+	for k, v := range s.activeMedia {
+		activeCopy[k] = v
+	}
 	s.mu.RUnlock()
 
 	out := make([]api.ZoneStatus, 0, len(players))
@@ -232,10 +249,46 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 			})
 			continue
 		}
+		if st.MediaID == "" && st.Kind != "sonos" && st.State != "STOPPED" {
+			if am, ok := activeCopy[st.ZoneID]; ok {
+				st.MediaID = am.MediaID
+				if st.Title == "" {
+					st.Title = am.Title
+				}
+				if st.Artist == "" {
+					st.Artist = am.Artist
+				}
+			}
+		}
+		if st.MediaID != "" {
+			if item, ok := s.catalog.Get(st.MediaID); ok {
+				if st.Title == "" {
+					st.Title = item.Title
+				}
+				if st.Artist == "" {
+					st.Artist = item.Artist
+				}
+				if ch := chapterAtPosition(item.Chapters, st.PositionSec); ch != "" {
+					st.Chapter = ch
+				}
+			}
+		}
 		out = append(out, st)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ZoneID < out[j].ZoneID })
 	return out
+}
+
+func chapterAtPosition(chapters []api.Chapter, posSec float64) string {
+	for _, ch := range chapters {
+		if posSec >= ch.StartSec && (ch.EndSec <= ch.StartSec || posSec < ch.EndSec) {
+			return ch.Title
+		}
+	}
+	if len(chapters) > 0 && posSec >= chapters[len(chapters)-1].StartSec {
+		return chapters[len(chapters)-1].Title
+	}
+	return ""
 }
 
 func loadOrCreateStreamKey(stateDir string) ([]byte, error) {
@@ -376,7 +429,12 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/play", s.handlePlay)
 	mux.HandleFunc("POST /api/v1/pause", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Pause(ctx) }))
 	mux.HandleFunc("POST /api/v1/resume", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Resume(ctx) }))
-	mux.HandleFunc("POST /api/v1/stop", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Stop(ctx) }))
+	mux.HandleFunc("POST /api/v1/stop", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error {
+		s.mu.Lock()
+		delete(s.activeMedia, p.ID())
+		s.mu.Unlock()
+		return p.Stop(ctx)
+	}))
 	mux.HandleFunc("POST /api/v1/seek", s.handleSeek)
 	mux.HandleFunc("POST /api/v1/volume", s.handleVolume)
 	mux.HandleFunc("POST /api/v1/rate", s.handleRate)
@@ -494,6 +552,7 @@ func (s *Server) handleFetchYT(w http.ResponseWriter, r *http.Request) {
 		for _, it := range s.catalog.List() {
 			if it.Path == res.AudioPath {
 				_ = s.store.ReplaceTranscriptSegments(it.ID, "youtube", res.Segments)
+				s.catalog.SetTranscriptStatus(it.ID, "youtube")
 				break
 			}
 		}
@@ -548,6 +607,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.catalog.SetTranscriptStatus(item.ID, "gemini")
 	_ = s.store.RecordTranscribedMinutes(day, durMins)
 	writeJSON(w, http.StatusOK, map[string]any{"media_id": item.ID, "segments": len(segs), "source": "gemini"})
 }
@@ -576,6 +636,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 
 	targetPath := req.Path
 	title := filepath.Base(targetPath)
+	artist := ""
 	mediaID := req.MediaID
 	if mediaID != "" {
 		item, ok := s.catalog.Get(mediaID)
@@ -585,6 +646,7 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		}
 		targetPath = item.Path
 		title = item.Title
+		artist = item.Artist
 	}
 	if targetPath == "" {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide media_id or path"))
@@ -596,7 +658,9 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	playURI := targetPath
+	var sonosPl *sonos.Player
 	if sp, ok := p.(*sonos.Player); ok {
+		sonosPl = sp
 		if !s.cfg.SonosEnabled {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("sonos LAN media streaming is disabled"))
 			return
@@ -622,10 +686,16 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if sonosPl != nil {
+		sonosPl.SetActiveMedia(mediaID, title, artist, playURI)
+	}
+	s.mu.Lock()
+	s.activeMedia[p.ID()] = activeZoneMedia{MediaID: mediaID, Title: title, Artist: artist}
+	s.mu.Unlock()
 	if s.store != nil && mediaID != "" {
 		_ = s.store.SaveBookmark(mediaID, req.StartSec)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "playing", "zone_id": p.ID(), "title": title})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "playing", "zone_id": p.ID(), "media_id": mediaID, "title": title})
 }
 
 func (s *Server) handleSimpleZoneAction(fn func(context.Context, player.ZonePlayer) error) http.HandlerFunc {

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wjkoh/ghostaudio/internal/api"
@@ -344,6 +345,12 @@ type Player struct {
 	coordinatorUUID    string
 	speakerBaseURL     string
 	coordinatorBaseURL string
+
+	mu              sync.RWMutex
+	activeMediaID   string
+	activeTitle     string
+	activeArtist    string
+	activeStreamURL string
 }
 
 // NewPlayer creates a Sonos ZonePlayer. AVTransport actions route to
@@ -376,6 +383,17 @@ func (p *Player) SpeakerHost() string {
 	return u.Hostname()
 }
 
+// SetActiveMedia records the catalog metadata associated with the current
+// GhostAudio stream playing on this Sonos zone.
+func (p *Player) SetActiveMedia(mediaID, title, artist, streamURL string) {
+	p.mu.Lock()
+	p.activeMediaID = mediaID
+	p.activeTitle = title
+	p.activeArtist = artist
+	p.activeStreamURL = streamURL
+	p.mu.Unlock()
+}
+
 func (p *Player) Play(ctx context.Context, streamURL string, title string, startSec float64) error {
 	didl, err := BuildDIDLLite(streamURL, title, guessMimeFromURL(streamURL))
 	if err != nil {
@@ -387,6 +405,10 @@ func (p *Player) Play(ctx context.Context, streamURL string, title string, start
 	if err := p.client.Play(ctx, p.coordinatorBaseURL); err != nil {
 		return err
 	}
+	p.mu.Lock()
+	p.activeTitle = title
+	p.activeStreamURL = streamURL
+	p.mu.Unlock()
 	if startSec > 0 {
 		return p.client.Seek(ctx, p.coordinatorBaseURL, startSec)
 	}
@@ -395,7 +417,15 @@ func (p *Player) Play(ctx context.Context, streamURL string, title string, start
 
 func (p *Player) Pause(ctx context.Context) error  { return p.client.Pause(ctx, p.coordinatorBaseURL) }
 func (p *Player) Resume(ctx context.Context) error { return p.client.Play(ctx, p.coordinatorBaseURL) }
-func (p *Player) Stop(ctx context.Context) error   { return p.client.Stop(ctx, p.coordinatorBaseURL) }
+func (p *Player) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	p.activeMediaID = ""
+	p.activeTitle = ""
+	p.activeArtist = ""
+	p.activeStreamURL = ""
+	p.mu.Unlock()
+	return p.client.Stop(ctx, p.coordinatorBaseURL)
+}
 func (p *Player) Seek(ctx context.Context, sec float64) error {
 	return p.client.Seek(ctx, p.coordinatorBaseURL, sec)
 }
@@ -416,11 +446,33 @@ func (p *Player) Status(ctx context.Context) (api.ZoneStatus, error) {
 	}
 	pos, _ := p.client.GetPositionInfo(ctx, p.coordinatorBaseURL)
 	vol, _ := p.client.GetVolume(ctx, p.speakerBaseURL)
+
+	p.mu.RLock()
+	mediaID := p.activeMediaID
+	title := p.activeTitle
+	artist := p.activeArtist
+	streamURL := p.activeStreamURL
+	p.mu.RUnlock()
+
+	// Only attach GhostAudio metadata when Sonos is still playing the stream
+	// we queued (ignore if the user switched the speaker to TV or another app).
+	if streamURL != "" && pos.TrackURI != "" && pos.TrackURI != streamURL {
+		mediaID = ""
+		title = ""
+		artist = ""
+	}
+	if state == "STOPPED" && pos.TrackURI == "" {
+		mediaID = ""
+	}
+
 	return api.ZoneStatus{
 		ZoneID:        p.id,
 		Name:          p.name,
 		Kind:          "sonos",
 		State:         state,
+		MediaID:       mediaID,
+		Title:         title,
+		Artist:        artist,
 		PositionSec:   pos.RelTimeSec,
 		DurationSec:   pos.DurationSec,
 		Volume:        vol,

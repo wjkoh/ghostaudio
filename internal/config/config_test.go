@@ -27,11 +27,11 @@ func TestIsExcludedPath(t *testing.T) {
 
 func TestAutoTranscribeConsentDefaults(t *testing.T) {
 	cfg := Default()
-	if !cfg.AllowsAutoTranscribe("podcast") || !cfg.AllowsAutoTranscribe("youtube") {
-		t.Fatalf("expected public podcast and youtube sources to be allowed by default")
+	if !cfg.AllowsAutoTranscribe("podcast") || !cfg.AllowsAutoTranscribe("youtube") || !cfg.AllowsAutoTranscribe("audiobook") {
+		t.Fatalf("expected spoken-word podcast, youtube, and audiobook sources to be allowed by default")
 	}
-	if cfg.AllowsAutoTranscribe("music") || cfg.AllowsAutoTranscribe("audiobook") {
-		t.Fatalf("expected local files to require explicit transcription opt-in")
+	if cfg.AllowsAutoTranscribe("music") || cfg.AllowsAutoTranscribe("master") {
+		t.Fatalf("expected local music files to require explicit transcription opt-in")
 	}
 }
 

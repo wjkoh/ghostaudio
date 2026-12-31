@@ -67,7 +67,7 @@ func Default() Config {
 		LibraryRoots:            []string{filepath.Join(home, "Music")},
 		MastersRoots:            nil,
 		ExcludedRoots:           nil,
-		AutoTranscribeSources:   []string{"podcast", "youtube"},
+		AutoTranscribeSources:   []string{"podcast", "youtube", "audiobook"},
 		GeminiKeyFile:           "",
 		MaxTranscribeMinsPerDay: DefaultMaxTranscribeMinsPerDay,
 		ZonePolicies: map[string]ZonePolicy{
