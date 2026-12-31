@@ -31,3 +31,13 @@ type LANStreamer interface {
 	SpeakerHost() string
 	SetActiveMedia(mediaID, title, artist, streamURL string)
 }
+
+// Groupable is an optional interface implemented by hardware-syncable multi-room
+// ZonePlayers (such as Sonos S2 rooms) supporting coordinator grouping and ungrouping.
+type Groupable interface {
+	UUID() string
+	CoordinatorUUID() string
+	BaseURL() string
+	JoinCoordinator(ctx context.Context, coordinatorUUID, coordinatorBaseURL string) error
+	LeaveGroup(ctx context.Context) error
+}

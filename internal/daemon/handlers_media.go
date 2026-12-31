@@ -145,6 +145,31 @@ func (s *Server) handleFetchYT(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleStageYT(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL        string `json:"url"`
+		StagingDir string `json:"staging_dir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.URL) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("provide url"))
+		return
+	}
+	stagingRoot := strings.TrimSpace(req.StagingDir)
+	if stagingRoot == "" {
+		stagingRoot = filepath.Join(s.cfg.StateDir, "staging")
+	}
+	if s.cfg.IsExcludedPath(stagingRoot) {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("staging_dir is inside excluded_roots"))
+		return
+	}
+	res, err := youtube.Stage(r.Context(), s.cfg, req.URL, stagingRoot)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleFetchEpisode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		EnclosureURL  string `json:"enclosure_url"`

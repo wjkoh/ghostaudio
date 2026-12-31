@@ -34,7 +34,7 @@ func TestTUIModelLifecycleControlsAndView(t *testing.T) {
 		if r.URL.Path == "/api/v1/status" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"zones": []api.ZoneStatus{
-					{ZoneID: "bedroom", Name: "Bedroom", Kind: "sonos", State: "PLAYING", Title: "Heart Sutra", Volume: 98, PositionSec: 42, DurationSec: 3600},
+					{ZoneID: "bedroom", Name: "Bedroom", Kind: "sonos", State: "PLAYING", Title: "Heart Sutra", Chapter: "Ch 1", Volume: 98, PositionSec: 42, DurationSec: 3600, RepeatPass: 2, RepeatTotal: 2, QueueLen: 3, SleepTimerRemaining: "00:14:55"},
 					{ZoneID: "mac-local", Name: "Mac Local", Kind: "darwin", State: "STOPPED", Title: "", Volume: 2, PositionSec: 0, DurationSec: 0},
 				},
 			})
@@ -73,14 +73,22 @@ func TestTUIModelLifecycleControlsAndView(t *testing.T) {
 		t.Fatalf("expected tickMsg to schedule refresh batch")
 	}
 
-	// View shows selected marker and both zones.
+	// View shows selected marker, chapter, repeat badge, queue depth, sleep countdown, and both zones.
 	view := m.View()
-	if !strings.Contains(view, "> Bedroom") || !strings.Contains(view, "Heart Sutra") || !strings.Contains(view, "Mac Local") {
-		t.Fatalf("unexpected populated view:\n%s", view)
+	for _, want := range []string{"> Bedroom", "Heart Sutra (Ch 1)", "[2/2]", "+3 queued", "sleep:00:14:55", "Mac Local"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in populated view:\n%s", want, view)
+		}
 	}
 
+	// 'n' triggers /api/v1/next and 't' toggles sleep timer via /api/v1/sleep.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	_ = cmd()
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	_ = cmd()
+
 	// Space on PLAYING zone sends /api/v1/pause.
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 	if cmd == nil {
 		t.Fatalf("expected pause cmd")
 	}
@@ -139,7 +147,7 @@ func TestTUIModelLifecycleControlsAndView(t *testing.T) {
 	mu.Lock()
 	gotCalls := strings.Join(calls, ",")
 	mu.Unlock()
-	for _, want := range []string{"POST /api/v1/pause", "POST /api/v1/resume", "POST /api/v1/stop", "POST /api/v1/volume"} {
+	for _, want := range []string{"POST /api/v1/pause", "POST /api/v1/resume", "POST /api/v1/stop", "POST /api/v1/volume", "POST /api/v1/next", "POST /api/v1/sleep"} {
 		if !strings.Contains(gotCalls, want) {
 			t.Errorf("missing expected call %q in %s", want, gotCalls)
 		}

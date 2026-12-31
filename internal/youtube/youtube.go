@@ -34,6 +34,110 @@ type FetchResult struct {
 	Segments  []transcribe.Segment `json:"segments,omitempty"`
 }
 
+// StageResult describes metadata and captions staged outside library roots for
+// pre-ingestion review and fact-checking before downloading audio.
+type StageResult struct {
+	Dir            string               `json:"dir"`
+	InfoPath       string               `json:"info_path,omitempty"`
+	TranscriptPath string               `json:"transcript_path,omitempty"`
+	Language       string               `json:"language"`
+	Metadata       InfoMetadata         `json:"metadata"`
+	Segments       []transcribe.Segment `json:"segments,omitempty"`
+	CharCount      int                  `json:"char_count"`
+}
+
+// Stage fetches only metadata (.info.json) and single-language captions into
+// stagingRoot/<videoID>/ without downloading audio into library roots, writing
+// a plain-text transcript.txt ready for review and fact-checking.
+func Stage(ctx context.Context, cfg config.Config, videoURL, stagingRoot string) (StageResult, error) {
+	ytdlp, err := cfg.ResolveHelper("yt-dlp")
+	if err != nil {
+		return StageResult{}, err
+	}
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		return StageResult{}, err
+	}
+
+	infoTemplate := filepath.Join(stagingRoot, "%(id)s", "%(id)s.%(ext)s")
+	args := []string{
+		"--skip-download",
+		"--no-playlist",
+		"--write-info-json",
+		"--print", "id",
+		"-o", infoTemplate,
+		videoURL,
+	}
+	out, err := exec.CommandContext(ctx, ytdlp, args...).CombinedOutput()
+	if err != nil {
+		return StageResult{}, fmt.Errorf("yt-dlp stage failed: %w\n%s", err, string(out))
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	videoID := ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		cand := strings.TrimSpace(lines[i])
+		if cand != "" && !strings.ContainsAny(cand, " \t/\\") {
+			videoID = cand
+			break
+		}
+	}
+	if videoID == "" {
+		return StageResult{}, fmt.Errorf("yt-dlp did not report a video ID:\n%s", string(out))
+	}
+
+	dir := filepath.Join(stagingRoot, videoID)
+	stem := filepath.Join(dir, videoID)
+	infoPath := stem + ".info.json"
+	res := StageResult{Dir: dir}
+	if meta, err := ParseInfoJSON(infoPath); err == nil {
+		res.InfoPath = infoPath
+		res.Metadata = meta
+	}
+
+	subLang := preferredSubLang(infoPath)
+	res.Language = subLang
+	res.Segments = loadSubtitleSidecars(stem+".m4a", stem)
+	if len(res.Segments) == 0 {
+		subArgs := []string{
+			"--skip-download",
+			"--no-playlist",
+			"--write-subs",
+			"--write-auto-subs",
+			"--sub-langs", subLang,
+			"--sub-format", "json3/vtt",
+			"--ignore-errors",
+			"-o", stem + ".%(ext)s",
+			videoURL,
+		}
+		_ = exec.CommandContext(ctx, ytdlp, subArgs...).Run()
+		res.Segments = loadSubtitleSidecars(stem+".m4a", stem)
+	}
+
+	if len(res.Segments) > 0 {
+		var b strings.Builder
+		for i, seg := range res.Segments {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(seg.Text)
+		}
+		plain := b.String()
+		transcriptPath := filepath.Join(dir, "transcript.txt")
+		if err := os.WriteFile(transcriptPath, []byte(plain), 0o644); err == nil {
+			res.TranscriptPath = transcriptPath
+			res.CharCount = len(plain)
+		}
+	}
+	return res, nil
+}
+
+// LoadSubtitleSidecars parses any .json3 or .vtt subtitle sidecar sitting next
+// to audioPath so catalog scans automatically hydrate searchable transcripts.
+func LoadSubtitleSidecars(audioPath string) []transcribe.Segment {
+	stem := strings.TrimSuffix(audioPath, filepath.Ext(audioPath))
+	return loadSubtitleSidecars(audioPath, stem)
+}
+
 // Fetch downloads native M4A audio plus .info.json chapters and single-language
 // captions via PATH-first yt-dlp without requiring ffmpeg in the ghostaudio flake
 // closure. Subtitle fetches run as a best-effort second pass targeting the video's

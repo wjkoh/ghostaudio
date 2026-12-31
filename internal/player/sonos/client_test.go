@@ -44,6 +44,8 @@ func TestSonosClientAndPlayerAgainstMockSpeaker(t *testing.T) {
 				t.Errorf("unexpected ConfigureSleepTimer body: %s", string(body))
 			}
 			_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:ConfigureSleepTimerResponse/></s:Body></s:Envelope>`))
+		case strings.HasSuffix(soapAction, "#GetRemainingSleepTimerDuration"):
+			_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetRemainingSleepTimerDurationResponse><RemainingSleepTimerDuration>00:19:45</RemainingSleepTimerDuration></u:GetRemainingSleepTimerDurationResponse></s:Body></s:Envelope>`))
 		default:
 			_, _ = w.Write([]byte(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:Ok/></s:Body></s:Envelope>`))
 		}
@@ -113,8 +115,22 @@ func TestSonosClientAndPlayerAgainstMockSpeaker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if st.State != "PLAYING" || st.MediaID != "m-office" || st.Title != "Test Track" || st.PositionSec != 75 || st.DurationSec != 330 || st.Volume != 28 {
+	if st.State != "PLAYING" || st.MediaID != "m-office" || st.Title != "Test Track" || st.PositionSec != 75 || st.DurationSec != 330 || st.Volume != 28 || st.SleepTimerRemaining != "00:19:45" {
 		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// Groupable interface: JoinCoordinator updates coordinator UUID & base URL, LeaveGroup restores standalone.
+	if err := p.JoinCoordinator(ctx, "RINCON_LIVING01400", mockSpeaker.URL); err != nil {
+		t.Fatalf("JoinCoordinator: %v", err)
+	}
+	if p.CoordinatorUUID() != "RINCON_LIVING01400" || p.UUID() != "RINCON_OFFICE01400" || p.BaseURL() != mockSpeaker.URL {
+		t.Fatalf("unexpected grouped state: uuid=%s coord=%s base=%s", p.UUID(), p.CoordinatorUUID(), p.BaseURL())
+	}
+	if err := p.LeaveGroup(ctx); err != nil {
+		t.Fatalf("LeaveGroup: %v", err)
+	}
+	if p.CoordinatorUUID() != "RINCON_OFFICE01400" {
+		t.Fatalf("expected standalone coordinator after LeaveGroup, got %s", p.CoordinatorUUID())
 	}
 
 	// If user switches Sonos to TV/Spotify natively, TrackURI no longer matches -> stale metadata must be suppressed.

@@ -131,6 +131,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				z := m.zones[m.selected]
 				return m, m.postCmd("/api/v1/stop", map[string]any{"zone_id": z.ZoneID})
 			}
+		case "n":
+			if len(m.zones) > 0 {
+				z := m.zones[m.selected]
+				return m, m.postCmd("/api/v1/next", map[string]any{"zone_id": z.ZoneID})
+			}
+		case "t":
+			if len(m.zones) > 0 {
+				z := m.zones[m.selected]
+				mins := 15
+				if z.SleepTimerRemaining != "" {
+					mins = 0
+				}
+				return m, m.postCmd("/api/v1/sleep", map[string]any{"zone_id": z.ZoneID, "minutes": mins})
+			}
 		case "+", "=":
 			if len(m.zones) > 0 {
 				z := m.zones[m.selected]
@@ -168,14 +182,28 @@ func (m model) View() string {
 	} else {
 		for i, z := range m.zones {
 			cursor := "  "
-			repeatTag := ""
+			var tags []string
 			if z.RepeatTotal > 1 {
-				repeatTag = fmt.Sprintf(" [%d/%d]", z.RepeatPass, z.RepeatTotal)
+				tags = append(tags, fmt.Sprintf("[%d/%d]", z.RepeatPass, z.RepeatTotal))
 			} else if z.RepeatTotal == -1 {
-				repeatTag = " [loop]"
+				tags = append(tags, "[loop]")
+			}
+			if z.QueueLen > 0 {
+				tags = append(tags, fmt.Sprintf("+%d queued", z.QueueLen))
+			}
+			if z.SleepTimerRemaining != "" {
+				tags = append(tags, "sleep:"+z.SleepTimerRemaining)
+			}
+			tagStr := ""
+			if len(tags) > 0 {
+				tagStr = " " + strings.Join(tags, " ")
+			}
+			titleText := z.Title
+			if z.Chapter != "" {
+				titleText = titleText + " (" + z.Chapter + ")"
 			}
 			line := fmt.Sprintf("%-15s %-6s %-15s vol:%3d%%  %.0fs/%.0fs%s  %s",
-				z.Name, z.Kind, z.State, z.Volume, z.PositionSec, z.DurationSec, repeatTag, z.Title)
+				z.Name, z.Kind, z.State, z.Volume, z.PositionSec, z.DurationSec, tagStr, titleText)
 			if i == m.selected {
 				cursor = "> "
 				b.WriteString(selectedStyle.Render(cursor+line) + "\n")
@@ -189,6 +217,6 @@ func (m model) View() string {
 		b.WriteString("\n" + errStyle.Render("Error: "+m.lastErr) + "\n")
 	}
 
-	b.WriteString("\n" + dimStyle.Render("Keys: j/k select | space pause/resume | s stop | +/- vol | r refresh | q quit") + "\n")
+	b.WriteString("\n" + dimStyle.Render("Keys: j/k select | space pause/resume | n next | s stop | t sleep 15m | +/- vol | r refresh | q quit") + "\n")
 	return b.String()
 }

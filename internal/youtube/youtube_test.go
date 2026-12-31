@@ -217,6 +217,56 @@ func TestPreferredSubLang(t *testing.T) {
 	}
 }
 
+func TestStageAndLoadSubtitleSidecars(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/bin")
+	binDir := t.TempDir()
+	stagingRoot := t.TempDir()
+	script := `#!/bin/sh
+DIR="` + stagingRoot + `/vidStage1"
+mkdir -p "$DIR"
+case "$*" in
+  *--write-subs*)
+    cat > "$DIR/vidStage1.ko.json3" <<'JSON'
+{"events":[{"tStartMs":0,"dDurationMs":2000,"segs":[{"utf8":"스테이징 검증 테스트"}]}]}
+JSON
+    ;;
+  *)
+    cat > "$DIR/vidStage1.info.json" <<'JSON'
+{"id":"vidStage1","title":"Macro Briefing","channel":"Analyst","language":"ko","duration":600}
+JSON
+    printf 'vidStage1\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "yt-dlp"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.HelpersBinDir = binDir
+
+	res, err := Stage(context.Background(), cfg, "https://youtu.be/vidStage1", stagingRoot)
+	if err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if res.Language != "ko" || res.Metadata.Title != "Macro Briefing" || len(res.Segments) != 1 || res.CharCount == 0 {
+		t.Fatalf("unexpected Stage result: %+v", res)
+	}
+	rawTxt, err := os.ReadFile(res.TranscriptPath)
+	if err != nil || string(rawTxt) != "스테이징 검증 테스트" {
+		t.Fatalf("unexpected staged transcript.txt: %q err=%v", string(rawTxt), err)
+	}
+
+	// LoadSubtitleSidecars discovers sibling .json3 next to audio files.
+	audioDir := t.TempDir()
+	audioPath := filepath.Join(audioDir, "Talk [vidStage1].m4a")
+	_ = os.WriteFile(audioPath, []byte("fake"), 0o644)
+	_ = os.WriteFile(filepath.Join(audioDir, "Talk [vidStage1].ko.json3"), []byte(`{"events":[{"tStartMs":1000,"dDurationMs":1500,"segs":[{"utf8":"자동 색인 확인"}]}]}`), 0o644)
+	segs := LoadSubtitleSidecars(audioPath)
+	if len(segs) != 1 || segs[0].Text != "자동 색인 확인" {
+		t.Fatalf("LoadSubtitleSidecars = %+v", segs)
+	}
+}
+
 func containsAll(s string, subs ...string) bool {
 	for _, sub := range subs {
 		if !stringContains(s, sub) {

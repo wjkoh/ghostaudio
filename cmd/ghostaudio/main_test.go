@@ -108,8 +108,20 @@ func TestCLIDaemonSubcommandsAgainstMockServer(t *testing.T) {
 		{"status", func() error { return runGet("/api/v1/status", []string{"--control-addr", addr}) }, "GET /api/v1/status"},
 		{"scan", func() error { return runPost("/api/v1/scan", nil, []string{"--control-addr", addr}) }, "POST /api/v1/scan"},
 		{"play", func() error {
-			return runPlay([]string{"--control-addr", addr, "--zone", "bedroom", "--media-id", "m1", "--start", "12.5", "--force"})
+			return runPlay([]string{"--control-addr", addr, "--zone", "bedroom", "--media-id", "m1", "--start", "12.5", "--repeat", "2", "--force"})
 		}, "POST /api/v1/play"},
+		{"queue-list", func() error { return runQueue([]string{"list", "--control-addr", addr, "--zone", "office"}) }, "GET /api/v1/queue"},
+		{"queue-add", func() error {
+			return runQueue([]string{"add", "--control-addr", addr, "--zone", "office", "--album", "Calm"})
+		}, "POST /api/v1/queue/add"},
+		{"queue-clear", func() error { return runQueue([]string{"clear", "--control-addr", addr, "--zone", "office"}) }, "POST /api/v1/queue/clear"},
+		{"next", func() error { return runZoneCmd("/api/v1/next", []string{"--control-addr", addr, "--zone", "office"}) }, "POST /api/v1/next"},
+		{"group", func() error {
+			return runGroup([]string{"--control-addr", addr, "--with", "living-room", "office"})
+		}, "POST /api/v1/group"},
+		{"ungroup", func() error { return runUngroup([]string{"--control-addr", addr, "office"}) }, "POST /api/v1/ungroup"},
+		{"history", func() error { return runHistory([]string{"--control-addr", addr, "--limit", "10"}) }, "GET /api/v1/history"},
+		{"stage-yt", func() error { return runStageYT([]string{"--control-addr", addr, "https://youtu.be/abc"}) }, "POST /api/v1/stage-yt"},
 		{"pause", func() error {
 			return runZoneCmd("/api/v1/pause", []string{"--control-addr", addr, "--zone", "bedroom"})
 		}, "POST /api/v1/pause"},
@@ -165,6 +177,15 @@ func TestCLIDaemonSubcommandsAgainstMockServer(t *testing.T) {
 	}
 	if err := runFetchYT([]string{"--control-addr", addr}); err == nil {
 		t.Errorf("expected usage error for runFetchYT")
+	}
+	if err := runStageYT([]string{"--control-addr", addr}); err == nil {
+		t.Errorf("expected usage error for runStageYT")
+	}
+	if err := runGroup([]string{"--control-addr", addr}); err == nil {
+		t.Errorf("expected usage error for runGroup")
+	}
+	if err := runUngroup([]string{"--control-addr", addr}); err == nil {
+		t.Errorf("expected usage error for runUngroup")
 	}
 	if err := runFetchEpisode([]string{"--control-addr", addr}); err == nil {
 		t.Errorf("expected usage error for runFetchEpisode")

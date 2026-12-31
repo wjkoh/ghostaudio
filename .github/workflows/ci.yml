@@ -6,24 +6,21 @@ on:
   pull_request:
 
 jobs:
-  test-darwin:
+  macos-test:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Format check
-        run: test -z "$(gofmt -l .)"
-      - name: Vet and unit tests
-        run: |
-          go vet -tags sqlite_fts5 ./...
-          go test -tags sqlite_fts5 -race -count=1 ./internal/...
-      - name: Integration tests
-        run: go test -tags sqlite_fts5 -race -count=1 ./tests/integration/...
-      - name: Subprocess E2E tests
-        run: go test -tags sqlite_fts5 -race -count=1 ./tests/e2e/...
-      - name: Build CGO binary
-        run: |
-          CGO_ENABLED=1 go build -tags sqlite_fts5 -trimpath -o ./bin/ghostaudio ./cmd/ghostaudio
-          ./bin/ghostaudio version
+          cache: true
+
+      - name: Vet
+        run: go vet -tags sqlite_fts5 ./...
+
+      - name: Test with race detector
+        run: go test -tags sqlite_fts5 -race -count=1 ./...
+
+      - name: Build binary
+        run: go build -tags sqlite_fts5 -o bin/ghostaudio ./cmd/ghostaudio

@@ -22,6 +22,7 @@ import (
 	"github.com/wjkoh/ghostaudio/internal/player/sonos"
 	"github.com/wjkoh/ghostaudio/internal/store"
 	"github.com/wjkoh/ghostaudio/internal/transcribe"
+	"github.com/wjkoh/ghostaudio/internal/youtube"
 )
 
 // Server coordinates the catalog, SQLite FTS5 store, local CoreAudio and Sonos
@@ -38,9 +39,11 @@ type Server struct {
 	newTranscriber func(apiKey string) transcribe.Transcriber
 
 	mu                 sync.RWMutex
+	historyMu          sync.Mutex
 	streams            map[string]string // deterministic HMAC token -> validated absolute audio file path
 	zones              map[string]player.ZonePlayer
 	activeMedia        map[string]activeZoneMedia // zone_id -> active catalog media metadata
+	queues             map[string][]api.QueueItem // zone_id -> pending FIFO tracks
 	repeatCancel       map[string]context.CancelFunc
 	repeatGen          uint64
 	repeatPollInterval time.Duration
@@ -52,6 +55,7 @@ type activeZoneMedia struct {
 	MediaID     string
 	Title       string
 	Artist      string
+	DurationSec float64
 	RepeatPass  int
 	RepeatTotal int
 	Gen         uint64
@@ -91,6 +95,7 @@ func New(cfg config.Config, version string) (*Server, error) {
 		streams:            make(map[string]string),
 		zones:              map[string]player.ZonePlayer{"mac-local": localPl},
 		activeMedia:        make(map[string]activeZoneMedia),
+		queues:             make(map[string][]api.QueueItem),
 		repeatCancel:       make(map[string]context.CancelFunc),
 		repeatPollInterval: 2 * time.Second,
 		localPlayer:        localPl,
@@ -167,6 +172,17 @@ func (s *Server) ScanAndPersist() (int, error) {
 		if statuses, err := s.store.TranscriptStatuses(); err == nil {
 			for id, st := range statuses {
 				s.catalog.SetTranscriptStatus(id, st)
+			}
+		}
+		// Automatically index any .json3/.vtt caption sidecars next to cataloged tracks.
+		for _, item := range s.catalog.List() {
+			if item.TranscriptStatus != "none" {
+				continue
+			}
+			if segs := youtube.LoadSubtitleSidecars(item.Path); len(segs) > 0 {
+				if err := s.store.ReplaceTranscriptSegments(item.ID, "youtube", segs); err == nil {
+					s.catalog.SetTranscriptStatus(item.ID, "youtube")
+				}
 			}
 		}
 	}
@@ -260,6 +276,12 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 	for k, v := range s.activeMedia {
 		activeCopy[k] = v
 	}
+	queueLens := make(map[string]int, len(s.queues))
+	for k, q := range s.queues {
+		if len(q) > 0 {
+			queueLens[k] = len(q)
+		}
+	}
 	s.mu.RUnlock()
 
 	out := make([]api.ZoneStatus, 0, len(players))
@@ -288,6 +310,9 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 				st.RepeatPass = am.RepeatPass
 				st.RepeatTotal = am.RepeatTotal
 			}
+		}
+		if qLen := queueLens[st.ZoneID]; qLen > 0 {
+			st.QueueLen = qLen
 		}
 		if st.MediaID != "" {
 			if item, ok := s.catalog.Get(st.MediaID); ok {
@@ -397,11 +422,19 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /api/v1/volume", s.handleVolume)
 	mux.HandleFunc("POST /api/v1/rate", s.handleRate)
 	mux.HandleFunc("POST /api/v1/sleep", s.handleSleep)
+	mux.HandleFunc("GET /api/v1/queue", s.handleQueueGet)
+	mux.HandleFunc("POST /api/v1/queue/add", s.handleQueueAdd)
+	mux.HandleFunc("POST /api/v1/queue/clear", s.handleQueueClear)
+	mux.HandleFunc("POST /api/v1/next", s.handleNext)
+	mux.HandleFunc("POST /api/v1/group", s.handleGroup)
+	mux.HandleFunc("POST /api/v1/ungroup", s.handleUngroup)
+	mux.HandleFunc("GET /api/v1/history", s.handleHistory)
 
 	mux.HandleFunc("POST /api/v1/subscribe", s.handleSubscribe)
 	mux.HandleFunc("POST /api/v1/import-opml", s.handleImportOPML)
 	mux.HandleFunc("POST /api/v1/discover-sonos", s.handleDiscoverSonos)
 	mux.HandleFunc("POST /api/v1/fetch-yt", s.handleFetchYT)
+	mux.HandleFunc("POST /api/v1/stage-yt", s.handleStageYT)
 	mux.HandleFunc("POST /api/v1/fetch-episode", s.handleFetchEpisode)
 	mux.HandleFunc("POST /api/v1/transcribe", s.handleTranscribe)
 

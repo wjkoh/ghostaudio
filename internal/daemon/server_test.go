@@ -639,3 +639,175 @@ func TestPlayRepeatPassesPauseAndStopCancellation(t *testing.T) {
 		t.Fatalf("expected stop to prevent any further repeats, playCalls=%d", callsAfterStop)
 	}
 }
+
+type fakeGroupableZone struct {
+	fakeZonePlayer
+	uuid       string
+	coordUUID  string
+	baseURL    string
+	joinedWith string
+	leftCount  int
+}
+
+func (g *fakeGroupableZone) UUID() string            { return g.uuid }
+func (g *fakeGroupableZone) CoordinatorUUID() string { g.mu.Lock(); defer g.mu.Unlock(); return g.coordUUID }
+func (g *fakeGroupableZone) BaseURL() string         { return g.baseURL }
+func (g *fakeGroupableZone) JoinCoordinator(_ context.Context, coordUUID, _ string) error {
+	g.mu.Lock()
+	g.coordUUID = coordUUID
+	g.joinedWith = coordUUID
+	g.mu.Unlock()
+	return nil
+}
+func (g *fakeGroupableZone) LeaveGroup(_ context.Context) error {
+	g.mu.Lock()
+	g.coordUUID = g.uuid
+	g.leftCount++
+	g.mu.Unlock()
+	return nil
+}
+
+func TestAlbumQueueHistoryGroupingAndAutoSidecarIndexing(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "lib")
+	exclDir := filepath.Join(tmp, "private")
+	t1 := filepath.Join(libDir, "music", "Calm Album", "01 - Dawn.wav")
+	t2 := filepath.Join(libDir, "music", "Calm Album", "02 - Dusk.wav")
+	yt := filepath.Join(libDir, "youtube", "Macro Talk [ytSide1].wav")
+	writeMiniWAV(t, t1, 1.0)
+	writeMiniWAV(t, t2, 1.0)
+	writeMiniWAV(t, yt, 1.0)
+	// Place a .json3 sidecar right next to yt so ScanAndPersist auto-indexes it into FTS5.
+	if err := os.WriteFile(filepath.Join(libDir, "youtube", "Macro Talk [ytSide1].ko.json3"), []byte(`{"events":[{"tStartMs":0,"dDurationMs":1500,"segs":[{"utf8":"사이드카 자동 색인 성공"}]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.LibraryRoots = []string{libDir}
+	cfg.ExcludedRoots = []string{exclDir}
+	cfg.SonosEnabled = false
+
+	srv, err := New(cfg, "0.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.repeatPollInterval = 10 * time.Millisecond
+
+	if n, err := srv.ScanAndPersist(); err != nil || n != 3 {
+		t.Fatalf("ScanAndPersist = (%d, %v), want 3", n, err)
+	}
+
+	// Verify yt sidecar was auto-indexed into SQLite FTS5.
+	var ytID, t1ID string
+	for _, it := range srv.Catalog().List() {
+		if it.Path == yt {
+			ytID = it.ID
+			if it.TranscriptStatus != "youtube" {
+				t.Fatalf("expected auto-indexed transcript_status='youtube', got %q", it.TranscriptStatus)
+			}
+		}
+		if it.Path == t1 {
+			t1ID = it.ID
+		}
+	}
+	hits, err := srv.Store().SearchTranscripts("사이드카 자동", ytID, 5)
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("expected FTS5 hit for auto-indexed sidecar, hits=%+v err=%v", hits, err)
+	}
+
+	// Register two groupable zones for album queue, history, and grouping tests.
+	office := &fakeGroupableZone{
+		fakeZonePlayer: fakeZonePlayer{id: "office", name: "Office", kind: "sonos", state: "STOPPED"},
+		uuid:           "RINCON_OFFICE", coordUUID: "RINCON_OFFICE", baseURL: "http://192.0.2.10:1400",
+	}
+	living := &fakeGroupableZone{
+		fakeZonePlayer: fakeZonePlayer{id: "living-room", name: "Living Room", kind: "sonos", state: "STOPPED"},
+		uuid:           "RINCON_LIVING", coordUUID: "RINCON_LIVING", baseURL: "http://192.0.2.11:1400",
+	}
+	srv.RegisterZone(office)
+	srv.RegisterZone(living)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7440"+path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ControlHandler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Play entire album: starts Track 01 and enqueues Track 02.
+	recAlbum := do(http.MethodPost, "/api/v1/play", `{"zone_id":"office","album":"Calm Album"}`)
+	if recAlbum.Code != http.StatusOK || !strings.Contains(recAlbum.Body.String(), `"queued":1`) {
+		t.Fatalf("POST /api/v1/play album = %d: %s", recAlbum.Code, recAlbum.Body.String())
+	}
+
+	// Queue GET shows 1 queued track; ZoneStatuses exposes QueueLen=1.
+	recQ := do(http.MethodGet, "/api/v1/queue?zone_id=office", "")
+	if recQ.Code != http.StatusOK || !strings.Contains(recQ.Body.String(), `"count":1`) {
+		t.Fatalf("GET /api/v1/queue = %d: %s", recQ.Code, recQ.Body.String())
+	}
+
+	// Finish Track 01 cleanly -> watcher logs completion to history.jsonl and auto-starts Track 02.
+	time.Sleep(35 * time.Millisecond)
+	office.mu.Lock()
+	office.state = "STOPPED"
+	office.posSec = 0
+	office.mu.Unlock()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		office.mu.Lock()
+		calls := office.playCalls
+		office.mu.Unlock()
+		if calls >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	office.mu.Lock()
+	if office.playCalls != 2 {
+		office.mu.Unlock()
+		t.Fatalf("expected auto-advance to Track 02, playCalls=%d", office.playCalls)
+	}
+	office.mu.Unlock()
+
+	// History endpoint should already show Track 01 completion.
+	recHist := do(http.MethodGet, "/api/v1/history?limit=10", "")
+	if recHist.Code != http.StatusOK || !strings.Contains(recHist.Body.String(), `"passes":1`) {
+		t.Fatalf("GET /api/v1/history = %d: %s", recHist.Code, recHist.Body.String())
+	}
+
+	// Add another track to queue, skip via /api/v1/next, and clear.
+	if rec := do(http.MethodPost, "/api/v1/queue/add", `{"zone_id":"office","media_id":"`+t1ID+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/queue/add = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, "/api/v1/next", `{"zone_id":"office"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/next = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, "/api/v1/queue/clear", `{"zone_id":"office"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/queue/clear = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Hardware group & ungroup endpoints.
+	if rec := do(http.MethodPost, "/api/v1/group", `{"zone_id":"office","coordinator_zone_id":"office"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 self-group, got %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/api/v1/group", `{"zone_id":"office","coordinator_zone_id":"living-room"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/group = %d: %s", rec.Code, rec.Body.String())
+	}
+	if office.CoordinatorUUID() != "RINCON_LIVING" {
+		t.Fatalf("expected office coordinator RINCON_LIVING, got %s", office.CoordinatorUUID())
+	}
+	if rec := do(http.MethodPost, "/api/v1/ungroup", `{"zone_id":"office"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/ungroup = %d: %s", rec.Code, rec.Body.String())
+	}
+	if office.CoordinatorUUID() != "RINCON_OFFICE" {
+		t.Fatalf("expected office standalone after ungroup, got %s", office.CoordinatorUUID())
+	}
+
+	// stage-yt rejects excluded staging_dir.
+	if rec := do(http.MethodPost, "/api/v1/stage-yt", `{"url":"https://youtu.be/abc","staging_dir":"`+exclDir+`"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 excluded staging_dir, got %d", rec.Code)
+	}
+}

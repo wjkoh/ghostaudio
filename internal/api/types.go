@@ -19,8 +19,30 @@ type ZoneStatus struct {
 	Rate                float64 `json:"rate"`
 	RepeatPass          int     `json:"repeat_pass,omitempty"`
 	RepeatTotal         int     `json:"repeat_total,omitempty"`
+	QueueLen            int     `json:"queue_len,omitempty"`
 	SleepTimerRemaining string  `json:"sleep_timer_remaining,omitempty"`
 	CoordinatorID       string  `json:"coordinator_id,omitempty"`
+}
+
+// QueueItem represents one queued track waiting to play on a zone.
+type QueueItem struct {
+	MediaID  string  `json:"media_id,omitempty"`
+	Path     string  `json:"path,omitempty"`
+	Title    string  `json:"title,omitempty"`
+	Artist   string  `json:"artist,omitempty"`
+	StartSec float64 `json:"start_sec,omitempty"`
+	Repeat   int     `json:"repeat,omitempty"`
+}
+
+// HistoryEvent records a completed track or multi-pass spoken-word playback session.
+type HistoryEvent struct {
+	CompletedAt time.Time `json:"completed_at"`
+	ZoneID      string    `json:"zone_id"`
+	MediaID     string    `json:"media_id,omitempty"`
+	Title       string    `json:"title"`
+	Artist      string    `json:"artist,omitempty"`
+	Passes      int       `json:"passes"`
+	DurationSec float64   `json:"duration_sec,omitempty"`
 }
 
 // Chapter represents one timed chapter inside an M4B audiobook or chaptered M4A.

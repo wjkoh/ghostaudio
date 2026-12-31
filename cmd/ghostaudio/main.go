@@ -44,6 +44,16 @@ func main() {
 		err = runPost("/api/v1/scan", nil, os.Args[2:])
 	case "play":
 		err = runPlay(os.Args[2:])
+	case "next":
+		err = runZoneCmd("/api/v1/next", os.Args[2:])
+	case "queue":
+		err = runQueue(os.Args[2:])
+	case "group":
+		err = runGroup(os.Args[2:])
+	case "ungroup":
+		err = runUngroup(os.Args[2:])
+	case "history":
+		err = runHistory(os.Args[2:])
 	case "pause":
 		err = runZoneCmd("/api/v1/pause", os.Args[2:])
 	case "resume":
@@ -66,6 +76,8 @@ func main() {
 		err = runSyncApplePodcasts(os.Args[2:])
 	case "fetch-yt":
 		err = runFetchYT(os.Args[2:])
+	case "stage-yt":
+		err = runStageYT(os.Args[2:])
 	case "fetch-episode":
 		err = runFetchEpisode(os.Args[2:])
 	case "transcribe":
@@ -210,12 +222,18 @@ Usage:
   ghostaudio serve [flags]                   Start loopback control + MCP + optional Sonos LAN daemon
   ghostaudio tui                             Launch interactive Bubble Tea TUI client
   ghostaudio status|zones|scan               Inspect active zones or rescan media roots
-  ghostaudio play [--zone ID] [--repeat N] <path|--media-id ID>
+  ghostaudio play [--zone ID] [--repeat N] [--album NAME] <path|--media-id ID>
+  ghostaudio queue <list|add|clear> [flags]  Manage per-zone playback queues
+  ghostaudio next [--zone ID]                Skip to the next queued track
+  ghostaudio group <zone> --with <coord>     Hardware-sync a Sonos room onto a coordinator
+  ghostaudio ungroup <zone>                  Detach a grouped Sonos room into standalone mode
+  ghostaudio history [--limit N]             Show completed playback history events
   ghostaudio pause|resume|stop [--zone ID]
   ghostaudio seek|vol|rate|sleep [--zone ID] <value>
   ghostaudio subscribe <feed-url>            Follow a podcast RSS feed in the daemon
   ghostaudio import-opml <file.opml>         Import podcast subscriptions from any OPML file
   ghostaudio sync-apple-podcasts             One-shot read-only export & import from macOS Apple Podcasts
+  ghostaudio stage-yt <youtube-url>          Stage YouTube metadata and captions for review
   ghostaudio fetch-yt <youtube-url>          Download native M4A audio, chapters, and captions
   ghostaudio fetch-episode <enclosure-url>   Download podcast episode audio and optional transcript
   ghostaudio transcribe [--force] <media-id> Transcribe via Gemini Transcribe 1

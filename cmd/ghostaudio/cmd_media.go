@@ -19,7 +19,7 @@ import (
 
 func runPlay(args []string) error {
 	cfg := config.Default()
-	var zoneID, mediaID string
+	var zoneID, mediaID, album string
 	var startSec float64
 	var repeat int
 	var force bool
@@ -27,6 +27,7 @@ func runPlay(args []string) error {
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
 	fs.StringVar(&zoneID, "zone", "mac-local", "target zone ID")
 	fs.StringVar(&mediaID, "media-id", "", "catalog media_id to play")
+	fs.StringVar(&album, "album", "", "catalog album name to play and queue in order")
 	fs.Float64Var(&startSec, "start", 0, "start offset in seconds")
 	fs.IntVar(&repeat, "repeat", 1, "total full plays (e.g. 2 plays twice, -1 loops until stopped)")
 	fs.BoolVar(&force, "force", false, "override quiet-hours guardrail")
@@ -40,11 +41,101 @@ func runPlay(args []string) error {
 	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/play", map[string]any{
 		"zone_id":   zoneID,
 		"media_id":  mediaID,
+		"album":     album,
 		"path":      path,
 		"start_sec": startSec,
 		"repeat":    repeat,
 		"force":     force,
 	})
+}
+
+func runQueue(args []string) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && (args[0] == "list" || args[0] == "add" || args[0] == "clear") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	cfg := config.Default()
+	var zoneID, mediaID, album string
+	var startSec float64
+	var repeat int
+	fs := flag.NewFlagSet("queue "+sub, flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&zoneID, "zone", "mac-local", "target zone ID")
+	if sub == "add" {
+		fs.StringVar(&mediaID, "media-id", "", "catalog media_id to enqueue")
+		fs.StringVar(&album, "album", "", "catalog album name to enqueue")
+		fs.Float64Var(&startSec, "start", 0, "start offset in seconds")
+		fs.IntVar(&repeat, "repeat", 1, "total full plays for queued item(s)")
+	}
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	switch sub {
+	case "list":
+		return doRequest(http.MethodGet, cfg.ControlAddr, "/api/v1/queue?zone_id="+zoneID, nil)
+	case "clear":
+		return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/queue/clear", map[string]any{"zone_id": zoneID})
+	case "add":
+		var path string
+		if fs.NArg() > 0 {
+			path = fs.Arg(0)
+		}
+		return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/queue/add", map[string]any{
+			"zone_id":   zoneID,
+			"media_id":  mediaID,
+			"album":     album,
+			"path":      path,
+			"start_sec": startSec,
+			"repeat":    repeat,
+		})
+	default:
+		return fmt.Errorf("usage: ghostaudio queue <list|add|clear> [--zone ID]")
+	}
+}
+
+func runGroup(args []string) error {
+	cfg := config.Default()
+	var withZone string
+	fs := flag.NewFlagSet("group", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&withZone, "with", "", "coordinator zone ID to join")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 || withZone == "" {
+		return fmt.Errorf("usage: ghostaudio group <member-zone> --with <coordinator-zone>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/group", map[string]any{
+		"zone_id":             fs.Arg(0),
+		"coordinator_zone_id": withZone,
+	})
+}
+
+func runUngroup(args []string) error {
+	cfg := config.Default()
+	fs := flag.NewFlagSet("ungroup", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio ungroup <zone>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/ungroup", map[string]any{"zone_id": fs.Arg(0)})
+}
+
+func runHistory(args []string) error {
+	cfg := config.Default()
+	var limit int
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.IntVar(&limit, "limit", 25, "maximum completed events to show")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return doRequest(http.MethodGet, cfg.ControlAddr, fmt.Sprintf("/api/v1/history?limit=%d", limit), nil)
 }
 
 func runZoneCmd(endpoint string, args []string) error {
@@ -236,6 +327,21 @@ func runFetchYT(args []string) error {
 		return fmt.Errorf("usage: ghostaudio fetch-yt <youtube-url>")
 	}
 	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/fetch-yt", map[string]any{"url": fs.Arg(0), "dest_dir": dest})
+}
+
+func runStageYT(args []string) error {
+	cfg := config.Default()
+	var stagingDir string
+	fs := flag.NewFlagSet("stage-yt", flag.ContinueOnError)
+	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
+	fs.StringVar(&stagingDir, "dir", "", "optional staging directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: ghostaudio stage-yt <youtube-url>")
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/stage-yt", map[string]any{"url": fs.Arg(0), "staging_dir": stagingDir})
 }
 
 func runFetchEpisode(args []string) error {

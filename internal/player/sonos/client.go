@@ -241,6 +241,22 @@ func (c *Client) ConfigureSleepTimer(ctx context.Context, baseURL string, d time
 	return err
 }
 
+// GetRemainingSleepTimerDuration returns the speaker's live HH:MM:SS sleep
+// timer countdown, or empty string when no timer is active.
+func (c *Client) GetRemainingSleepTimerDuration(ctx context.Context, baseURL string) (string, error) {
+	raw, err := c.soapCall(ctx, baseURL, "/MediaRenderer/AVTransport/Control", AVTransportService, "GetRemainingSleepTimerDuration", [][2]string{
+		{"InstanceID", "0"},
+	})
+	if err != nil {
+		return "", err
+	}
+	rem := strings.TrimSpace(extractXMLTag(raw, "RemainingSleepTimerDuration"))
+	if rem == "" || rem == "00:00:00" || rem == "0:00:00" {
+		return "", nil
+	}
+	return rem, nil
+}
+
 func (c *Client) BecomeCoordinatorOfStandaloneGroup(ctx context.Context, baseURL string) error {
 	_, err := c.soapCall(ctx, baseURL, "/MediaRenderer/AVTransport/Control", AVTransportService, "BecomeCoordinatorOfStandaloneGroup", [][2]string{
 		{"InstanceID", "0"},
@@ -374,9 +390,57 @@ func (p *Player) ID() string   { return p.id }
 func (p *Player) Name() string { return p.name }
 func (p *Player) Kind() string { return "sonos" }
 
+// UUID returns the Sonos speaker's RINCON identifier.
+func (p *Player) UUID() string { return p.uuid }
+
+// BaseURL returns the speaker's local UPnP HTTP endpoint.
+func (p *Player) BaseURL() string { return p.speakerBaseURL }
+
+// CoordinatorUUID returns the active group coordinator's RINCON identifier.
+func (p *Player) CoordinatorUUID() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.coordinatorUUID
+}
+
+func (p *Player) coordinatorBase() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.coordinatorBaseURL
+}
+
+// JoinCoordinator hardware-groups this speaker onto another Sonos room's coordinator.
+func (p *Player) JoinCoordinator(ctx context.Context, coordinatorUUID, coordinatorBaseURL string) error {
+	if coordinatorUUID == "" {
+		return fmt.Errorf("coordinator UUID is required")
+	}
+	if err := p.client.JoinCoordinator(ctx, p.speakerBaseURL, coordinatorUUID); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.coordinatorUUID = coordinatorUUID
+	if coordinatorBaseURL != "" {
+		p.coordinatorBaseURL = coordinatorBaseURL
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+// LeaveGroup ungroups this speaker so it becomes its own standalone coordinator.
+func (p *Player) LeaveGroup(ctx context.Context) error {
+	if err := p.client.BecomeCoordinatorOfStandaloneGroup(ctx, p.speakerBaseURL); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.coordinatorUUID = p.uuid
+	p.coordinatorBaseURL = p.speakerBaseURL
+	p.mu.Unlock()
+	return nil
+}
+
 // SpeakerHost returns the speaker's IP/host for LAN route probing.
 func (p *Player) SpeakerHost() string {
-	u, err := url.Parse(p.coordinatorBaseURL)
+	u, err := url.Parse(p.coordinatorBase())
 	if err != nil {
 		return ""
 	}
@@ -399,10 +463,11 @@ func (p *Player) Play(ctx context.Context, streamURL string, title string, start
 	if err != nil {
 		return err
 	}
-	if err := p.client.SetAVTransportURI(ctx, p.coordinatorBaseURL, streamURL, didl); err != nil {
+	coordBase := p.coordinatorBase()
+	if err := p.client.SetAVTransportURI(ctx, coordBase, streamURL, didl); err != nil {
 		return err
 	}
-	if err := p.client.Play(ctx, p.coordinatorBaseURL); err != nil {
+	if err := p.client.Play(ctx, coordBase); err != nil {
 		return err
 	}
 	p.mu.Lock()
@@ -410,24 +475,25 @@ func (p *Player) Play(ctx context.Context, streamURL string, title string, start
 	p.activeStreamURL = streamURL
 	p.mu.Unlock()
 	if startSec > 0 {
-		return p.client.Seek(ctx, p.coordinatorBaseURL, startSec)
+		return p.client.Seek(ctx, coordBase, startSec)
 	}
 	return nil
 }
 
-func (p *Player) Pause(ctx context.Context) error  { return p.client.Pause(ctx, p.coordinatorBaseURL) }
-func (p *Player) Resume(ctx context.Context) error { return p.client.Play(ctx, p.coordinatorBaseURL) }
+func (p *Player) Pause(ctx context.Context) error  { return p.client.Pause(ctx, p.coordinatorBase()) }
+func (p *Player) Resume(ctx context.Context) error { return p.client.Play(ctx, p.coordinatorBase()) }
 func (p *Player) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	p.activeMediaID = ""
 	p.activeTitle = ""
 	p.activeArtist = ""
 	p.activeStreamURL = ""
+	coordBase := p.coordinatorBaseURL
 	p.mu.Unlock()
-	return p.client.Stop(ctx, p.coordinatorBaseURL)
+	return p.client.Stop(ctx, coordBase)
 }
 func (p *Player) Seek(ctx context.Context, sec float64) error {
-	return p.client.Seek(ctx, p.coordinatorBaseURL, sec)
+	return p.client.Seek(ctx, p.coordinatorBase(), sec)
 }
 func (p *Player) SetVolume(ctx context.Context, volume int) error {
 	return p.client.SetVolume(ctx, p.speakerBaseURL, volume)
@@ -436,22 +502,25 @@ func (p *Player) SetRate(_ context.Context, _ float64) error {
 	return fmt.Errorf("Sonos hardware UPnP does not support variable playback speed")
 }
 func (p *Player) SetSleepTimer(ctx context.Context, d time.Duration) error {
-	return p.client.ConfigureSleepTimer(ctx, p.coordinatorBaseURL, d)
+	return p.client.ConfigureSleepTimer(ctx, p.coordinatorBase(), d)
 }
 
 func (p *Player) Status(ctx context.Context) (api.ZoneStatus, error) {
-	state, err := p.client.GetTransportState(ctx, p.coordinatorBaseURL)
+	coordBase := p.coordinatorBase()
+	state, err := p.client.GetTransportState(ctx, coordBase)
 	if err != nil {
 		return api.ZoneStatus{}, err
 	}
-	pos, _ := p.client.GetPositionInfo(ctx, p.coordinatorBaseURL)
+	pos, _ := p.client.GetPositionInfo(ctx, coordBase)
 	vol, _ := p.client.GetVolume(ctx, p.speakerBaseURL)
+	sleepRem, _ := p.client.GetRemainingSleepTimerDuration(ctx, coordBase)
 
 	p.mu.RLock()
 	mediaID := p.activeMediaID
 	title := p.activeTitle
 	artist := p.activeArtist
 	streamURL := p.activeStreamURL
+	coordUUID := p.coordinatorUUID
 	p.mu.RUnlock()
 
 	// Only attach GhostAudio metadata when Sonos is still playing the stream
@@ -466,18 +535,19 @@ func (p *Player) Status(ctx context.Context) (api.ZoneStatus, error) {
 	}
 
 	return api.ZoneStatus{
-		ZoneID:        p.id,
-		Name:          p.name,
-		Kind:          "sonos",
-		State:         state,
-		MediaID:       mediaID,
-		Title:         title,
-		Artist:        artist,
-		PositionSec:   pos.RelTimeSec,
-		DurationSec:   pos.DurationSec,
-		Volume:        vol,
-		Rate:          1.0,
-		CoordinatorID: p.coordinatorUUID,
+		ZoneID:              p.id,
+		Name:                p.name,
+		Kind:                "sonos",
+		State:               state,
+		MediaID:             mediaID,
+		Title:               title,
+		Artist:              artist,
+		PositionSec:         pos.RelTimeSec,
+		DurationSec:         pos.DurationSec,
+		Volume:              vol,
+		Rate:                1.0,
+		SleepTimerRemaining: sleepRem,
+		CoordinatorID:       coordUUID,
 	}, nil
 }
 
