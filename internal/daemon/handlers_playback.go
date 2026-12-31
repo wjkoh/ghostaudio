@@ -194,6 +194,7 @@ func (s *Server) startQueueItem(ctx context.Context, p player.ZonePlayer, item a
 	s.mu.Lock()
 	s.repeatGen++
 	gen := s.repeatGen
+	delete(s.interrupted, p.ID())
 	s.activeMedia[p.ID()] = activeZoneMedia{
 		MediaID:     mediaID,
 		Title:       title,
@@ -204,7 +205,7 @@ func (s *Server) startQueueItem(ctx context.Context, p player.ZonePlayer, item a
 		Gen:         gen,
 	}
 	s.mu.Unlock()
-	s.startZoneWatcher(p, isLAN, lanPlayer, playURI, mediaID, title, artist, durationSec, repeatTotal, gen)
+	s.startZoneWatcher(p, isLAN, lanPlayer, playURI, targetPath, mediaID, title, artist, startSec, durationSec, repeatTotal, gen)
 
 	if s.store != nil && mediaID != "" {
 		_ = s.store.SaveBookmark(mediaID, startSec)
@@ -233,8 +234,8 @@ func (s *Server) startZoneWatcher(
 	p player.ZonePlayer,
 	isLAN bool,
 	lanPlayer player.LANStreamer,
-	playURI, mediaID, title, artist string,
-	durationSec float64,
+	playURI, targetPath, mediaID, title, artist string,
+	initialStartSec, durationSec float64,
 	repeatTotal int,
 	gen uint64,
 ) {
@@ -270,6 +271,45 @@ func (s *Server) startZoneWatcher(
 
 		currentPass := 1
 		sawPlaying := false
+		lastPosSec := initialStartSec
+		lastSavedPos := initialStartSec
+		saveInterrupted := func(reason string, dur float64) {
+			if s.store != nil && mediaID != "" && lastPosSec > 0 {
+				_ = s.store.SaveBookmark(mediaID, lastPosSec)
+			}
+			remRepeat := 1
+			if repeatTotal == -1 {
+				remRepeat = -1
+			} else if repeatTotal > currentPass {
+				remRepeat = repeatTotal - currentPass + 1
+			}
+			s.mu.Lock()
+			if am, ok := s.activeMedia[zoneID]; ok && am.Gen == gen {
+				s.interrupted[zoneID] = api.QueueItem{
+					MediaID:  mediaID,
+					Path:     targetPath,
+					Title:    title,
+					Artist:   artist,
+					StartSec: lastPosSec,
+					Repeat:   remRepeat,
+				}
+			}
+			s.mu.Unlock()
+			s.appendHistoryEvent(api.HistoryEvent{
+				CompletedAt: time.Now().UTC(),
+				EventType:   "interrupted",
+				Reason:      reason,
+				ZoneID:      zoneID,
+				MediaID:     mediaID,
+				Title:       title,
+				Artist:      artist,
+				PositionSec: lastPosSec,
+				Passes:      currentPass,
+				RepeatTotal: repeatTotal,
+				DurationSec: dur,
+			})
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -289,16 +329,33 @@ func (s *Server) startZoneWatcher(
 				continue
 			}
 
-			// Abort immediately if external media (e.g., Sonos TV/AirPlay) took over.
+			dur := durationSec
+			if dur <= 0 {
+				dur = st.DurationSec
+			}
+
+			// Abort immediately if external media (e.g., Sonos TV/AirPlay) took over,
+			// preserving the last known playhead bookmark and remaining repeat passes.
 			if isLAN && mediaID != "" && st.MediaID != mediaID && (st.State == "PLAYING" || st.State == "TRANSITIONING") {
+				saveInterrupted("external_takeover", dur)
 				return
 			}
 
 			switch st.State {
 			case "PLAYING", "TRANSITIONING":
 				sawPlaying = true
+				if st.PositionSec > 0 && (mediaID == "" || st.MediaID == "" || st.MediaID == mediaID) {
+					lastPosSec = st.PositionSec
+					if s.store != nil && mediaID != "" && (lastPosSec-lastSavedPos >= 10 || lastSavedPos-lastPosSec >= 10) {
+						_ = s.store.SaveBookmark(mediaID, lastPosSec)
+						lastSavedPos = lastPosSec
+					}
+				}
 				continue
 			case "PAUSED", "PAUSED_PLAYBACK":
+				if st.PositionSec > 0 && (mediaID == "" || st.MediaID == "" || st.MediaID == mediaID) {
+					lastPosSec = st.PositionSec
+				}
 				continue
 			case "STOPPED":
 				if !sawPlaying {
@@ -307,6 +364,8 @@ func (s *Server) startZoneWatcher(
 				// Distinguish a natural end-of-track (position reset to 0 or within 5s of end)
 				// from an external mid-track stop or sleep timer.
 				if st.PositionSec > 0 && st.DurationSec > 0 && st.PositionSec < st.DurationSec-5 {
+					lastPosSec = st.PositionSec
+					saveInterrupted("stopped_mid_track", dur)
 					return
 				}
 				if repeatTotal == -1 || currentPass < repeatTotal {
@@ -319,6 +378,8 @@ func (s *Server) startZoneWatcher(
 					}
 					currentPass = nextPass
 					sawPlaying = false
+					lastPosSec = 0
+					lastSavedPos = 0
 					s.mu.Lock()
 					if cur, ok := s.activeMedia[zoneID]; ok && cur.Gen == gen {
 						cur.RepeatPass = currentPass
@@ -328,18 +389,19 @@ func (s *Server) startZoneWatcher(
 					continue
 				}
 
-				// Final pass finished cleanly: append completion event to history.jsonl.
-				dur := durationSec
-				if dur <= 0 {
-					dur = st.DurationSec
+				// Final pass finished cleanly: clear saved bookmark and log completion event.
+				if s.store != nil && mediaID != "" {
+					_ = s.store.SaveBookmark(mediaID, 0)
 				}
 				s.appendHistoryEvent(api.HistoryEvent{
 					CompletedAt: time.Now().UTC(),
+					EventType:   "completed",
 					ZoneID:      zoneID,
 					MediaID:     mediaID,
 					Title:       title,
 					Artist:      artist,
 					Passes:      currentPass,
+					RepeatTotal: repeatTotal,
 					DurationSec: dur,
 				})
 
@@ -355,6 +417,42 @@ func (s *Server) startZoneWatcher(
 			}
 		}
 	}()
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ZoneID string `json:"zone_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	p, err := s.getZone(req.ZoneID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+
+	s.mu.RLock()
+	interruptedItem, hasInterrupted := s.interrupted[p.ID()]
+	s.mu.RUnlock()
+
+	if hasInterrupted {
+		st, stErr := p.Status(r.Context())
+		if stErr == nil && st.State != "PAUSED" && st.State != "PAUSED_PLAYBACK" {
+			resp, statusCode, err := s.startQueueItem(r.Context(), p, interruptedItem)
+			if err != nil {
+				writeErr(w, statusCode, err)
+				return
+			}
+			resp["resumed_from_sec"] = interruptedItem.StartSec
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+	}
+
+	if err := p.Resume(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "zone_id": p.ID()})
 }
 
 func (s *Server) popNextQueueItem(zoneID string, expectedGen uint64) (api.QueueItem, bool) {

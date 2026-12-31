@@ -61,6 +61,7 @@ func Stage(ctx context.Context, cfg config.Config, videoURL, stagingRoot string)
 	infoTemplate := filepath.Join(stagingRoot, "%(id)s", "%(id)s.%(ext)s")
 	args := []string{
 		"--skip-download",
+		"--no-simulate",
 		"--no-playlist",
 		"--write-info-json",
 		"--print", "id",

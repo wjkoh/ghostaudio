@@ -811,3 +811,118 @@ func TestAlbumQueueHistoryGroupingAndAutoSidecarIndexing(t *testing.T) {
 		t.Fatalf("expected 403 excluded staging_dir, got %d", rec.Code)
 	}
 }
+
+type fakeLANZone struct {
+	fakeZonePlayer
+	host string
+}
+
+func (l *fakeLANZone) SpeakerHost() string { return l.host }
+func (l *fakeLANZone) SetActiveMedia(mediaID, _, _, _ string) {
+	l.mu.Lock()
+	l.mediaID = mediaID
+	l.mu.Unlock()
+}
+
+func TestExternalTakeoverSavesBookmarkAndResumes(t *testing.T) {
+	tmp := t.TempDir()
+	libDir := filepath.Join(tmp, "lib")
+	ep1 := filepath.Join(libDir, "podcasts", "macro1.wav")
+	ep2 := filepath.Join(libDir, "podcasts", "macro2.wav")
+	writeMiniWAV(t, ep1, 1.0)
+	writeMiniWAV(t, ep2, 1.0)
+
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(tmp, "state")
+	cfg.LibraryRoots = []string{libDir}
+	cfg.SonosEnabled = true
+
+	srv, err := New(cfg, "0.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	srv.repeatPollInterval = 10 * time.Millisecond
+
+	if _, err := srv.ScanAndPersist(); err != nil {
+		t.Fatal(err)
+	}
+	var ep1ID, ep2ID string
+	for _, it := range srv.Catalog().List() {
+		if it.Path == ep1 {
+			ep1ID = it.ID
+		}
+		if it.Path == ep2 {
+			ep2ID = it.ID
+		}
+	}
+
+	lr := &fakeLANZone{
+		fakeZonePlayer: fakeZonePlayer{id: "living-room", name: "Living Room", kind: "sonos", state: "STOPPED"},
+		host:           "127.0.0.1",
+	}
+	srv.RegisterZone(lr)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:7440"+path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ControlHandler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Start ep1 with repeat=2 and enqueue ep2 behind it.
+	if rec := do(http.MethodPost, "/api/v1/play", `{"zone_id":"living-room","media_id":"`+ep1ID+`","repeat":2}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/play = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, "/api/v1/queue/add", `{"zone_id":"living-room","media_id":"`+ep2ID+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/queue/add = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate playback reaching 425.5s, then TV taking over (MediaID cleared while PLAYING).
+	lr.mu.Lock()
+	lr.posSec = 425.5
+	lr.mu.Unlock()
+	time.Sleep(30 * time.Millisecond)
+
+	lr.mu.Lock()
+	lr.mediaID = ""
+	lr.posSec = 0
+	lr.state = "PLAYING"
+	lr.mu.Unlock()
+
+	// Wait for watcher to detect external takeover, persist bookmark, and record interrupted event.
+	deadline := time.Now().Add(time.Second)
+	var savedPos float64
+	var ok bool
+	for time.Now().Before(deadline) {
+		savedPos, ok, _ = srv.Store().GetBookmark(ep1ID)
+		if ok && savedPos == 425.5 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ok || savedPos != 425.5 {
+		t.Fatalf("expected bookmark 425.5 after TV takeover, got (%v, %v)", savedPos, ok)
+	}
+
+	// History records interrupted event with exact position and reason.
+	recHist := do(http.MethodGet, "/api/v1/history?limit=5", "")
+	if !strings.Contains(recHist.Body.String(), `"event_type":"interrupted"`) || !strings.Contains(recHist.Body.String(), `"position_sec":425.5`) {
+		t.Fatalf("expected interrupted event in history, got: %s", recHist.Body.String())
+	}
+
+	// Queue remains intact while TV plays; calling /api/v1/resume restores ep1 at 425.5s with repeat=2!
+	lr.mu.Lock()
+	lr.state = "STOPPED"
+	lr.mu.Unlock()
+	recRes := do(http.MethodPost, "/api/v1/resume", `{"zone_id":"living-room"}`)
+	if recRes.Code != http.StatusOK || !strings.Contains(recRes.Body.String(), `"resumed_from_sec":425.5`) || !strings.Contains(recRes.Body.String(), `"repeat_total":2`) {
+		t.Fatalf("POST /api/v1/resume after TV takeover = %d: %s", recRes.Code, recRes.Body.String())
+	}
+	lr.mu.Lock()
+	gotPos := lr.posSec
+	lr.mu.Unlock()
+	if gotPos != 425.5 {
+		t.Fatalf("expected resumed playhead at 425.5, got %v", gotPos)
+	}
+}

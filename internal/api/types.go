@@ -34,14 +34,18 @@ type QueueItem struct {
 	Repeat   int     `json:"repeat,omitempty"`
 }
 
-// HistoryEvent records a completed track or multi-pass spoken-word playback session.
+// HistoryEvent records a completed or interrupted playback session.
 type HistoryEvent struct {
 	CompletedAt time.Time `json:"completed_at"`
+	EventType   string    `json:"event_type,omitempty"` // "completed" (default) or "interrupted"
+	Reason      string    `json:"reason,omitempty"`
 	ZoneID      string    `json:"zone_id"`
 	MediaID     string    `json:"media_id,omitempty"`
 	Title       string    `json:"title"`
 	Artist      string    `json:"artist,omitempty"`
+	PositionSec float64   `json:"position_sec,omitempty"`
 	Passes      int       `json:"passes"`
+	RepeatTotal int       `json:"repeat_total,omitempty"`
 	DurationSec float64   `json:"duration_sec,omitempty"`
 }
 

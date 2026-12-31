@@ -43,6 +43,7 @@ type Server struct {
 	streams            map[string]string // deterministic HMAC token -> validated absolute audio file path
 	zones              map[string]player.ZonePlayer
 	activeMedia        map[string]activeZoneMedia // zone_id -> active catalog media metadata
+	interrupted        map[string]api.QueueItem   // zone_id -> last externally interrupted item for resume
 	queues             map[string][]api.QueueItem // zone_id -> pending FIFO tracks
 	repeatCancel       map[string]context.CancelFunc
 	repeatGen          uint64
@@ -95,6 +96,7 @@ func New(cfg config.Config, version string) (*Server, error) {
 		streams:            make(map[string]string),
 		zones:              map[string]player.ZonePlayer{"mac-local": localPl},
 		activeMedia:        make(map[string]activeZoneMedia),
+		interrupted:        make(map[string]api.QueueItem),
 		queues:             make(map[string][]api.QueueItem),
 		repeatCancel:       make(map[string]context.CancelFunc),
 		repeatPollInterval: 2 * time.Second,
@@ -409,12 +411,13 @@ func (s *Server) ControlHandler() http.Handler {
 		s.saveActiveZoneBookmark(ctx, p)
 		return p.Pause(ctx)
 	}))
-	mux.HandleFunc("POST /api/v1/resume", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error { return p.Resume(ctx) }))
+	mux.HandleFunc("POST /api/v1/resume", s.handleResume)
 	mux.HandleFunc("POST /api/v1/stop", s.handleSimpleZoneAction(func(ctx context.Context, p player.ZonePlayer) error {
 		s.saveActiveZoneBookmark(ctx, p)
 		s.cancelRepeat(p.ID())
 		s.mu.Lock()
 		delete(s.activeMedia, p.ID())
+		delete(s.interrupted, p.ID())
 		s.mu.Unlock()
 		return p.Stop(ctx)
 	}))
