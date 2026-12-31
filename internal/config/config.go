@@ -35,7 +35,6 @@ type Config struct {
 	MediaAddr               string                `yaml:"media_addr" json:"media_addr"`
 	SonosEnabled            bool                  `yaml:"sonos_enabled" json:"sonos_enabled"`
 	SonosHosts              []string              `yaml:"sonos_hosts,omitempty" json:"sonos_hosts,omitempty"`
-	ApplePodcastsSync       bool                  `yaml:"apple_podcasts_sync" json:"apple_podcasts_sync"`
 	StateDir                string                `yaml:"state_dir" json:"state_dir"`
 	HelpersBinDir           string                `yaml:"helpers_bin_dir,omitempty" json:"helpers_bin_dir,omitempty"`
 	LibraryRoots            []string              `yaml:"library_roots" json:"library_roots"`
@@ -63,7 +62,6 @@ func Default() Config {
 		ControlAddr:             DefaultControlAddr,
 		MediaAddr:               fmt.Sprintf("0.0.0.0:%d", DefaultMediaPort),
 		SonosEnabled:            true,
-		ApplePodcastsSync:       false,
 		StateDir:                stateDir,
 		HelpersBinDir:           filepath.Join(stateDir, "nix-helpers", "bin"),
 		LibraryRoots:            []string{filepath.Join(home, "Music")},

@@ -3,7 +3,6 @@ version: '3'
 vars:
   APP_BUNDLE: '{{.HOME}}/Applications/GhostAudio.app'
   STATE_DIR: '{{.HOME}}/.local/state/ghostaudio'
-  CODESIGN_IDENTITY: 'GhostAudio Local CodeSign'
 
 tasks:
   test:unit:
@@ -23,7 +22,7 @@ tasks:
       - go test -tags sqlite_fts5 -race -count=1 ./tests/e2e/...
 
   test:live:
-    desc: Run opt-in live hardware acceptance tests (CoreAudio, LAN Sonos discovery, Apple Podcasts TCC)
+    desc: Run opt-in live hardware acceptance tests (CoreAudio and LAN Sonos discovery)
     cmds:
       - go test -v -tags "sqlite_fts5 live" -count=1 ./tests/live/...
 
@@ -44,7 +43,7 @@ tasks:
       - gofmt -w .
 
   install:
-    desc: Package pure signed GhostAudio.app bundle, optional GC-rooted Nix helpers, and CLI symlink
+    desc: Package pure GhostAudio.app bundle, optional GC-rooted Nix helpers, and CLI symlink
     deps: [build]
     cmds:
       - |
@@ -66,13 +65,7 @@ tasks:
         mkdir -p "$APP/Contents/MacOS"
         cp ./bin/ghostaudio "$APP/Contents/MacOS/ghostaudio"
         cp ./packaging/Info.plist.tmpl "$APP/Contents/Info.plist"
-
-        if security find-identity -v -p codesigning | grep -q "{{.CODESIGN_IDENTITY}}"; then
-          codesign --force --deep --options runtime --sign "{{.CODESIGN_IDENTITY}}" "$APP"
-          codesign -d -r- "$APP" 2>&1 | grep -q 'identifier "io.github.wjkoh.ghostaudio" and certificate leaf'
-        else
-          echo "NOTE: '{{.CODESIGN_IDENTITY}}' not found in Keychain; skipping persistent TCC codesign." >&2
-        fi
+        codesign --force --deep --sign - --identifier "io.github.wjkoh.ghostaudio" "$APP"
         mkdir -p "$HOME/.local/bin"
         ln -sf "$APP/Contents/MacOS/ghostaudio" "$HOME/.local/bin/ghostaudio"
 

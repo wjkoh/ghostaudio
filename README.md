@@ -9,7 +9,7 @@ macOS-native Go audio daemon, optional Sonos S2 LAN controller, CLI, TUI, and re
 * **Zero external media players:** Links macOS `AudioToolbox`, `AVFoundation`, `CoreAudio`, and `CoreMedia` natively for FLAC up to 24-bit 192 kHz, MP3, M4A, M4B chapters, pitch-preserved spoken-word playback speed, and native audio clip slicing with zero `ffmpeg` or `mpv` required.
 * **Read-only MCP for AI agents:** Exposes catalog metadata, recent podcast lookup, transcript search, and audio clip slicing over Streamable HTTP at `http://127.0.0.1:7440/mcp` with DNS-rebinding and cross-origin protection.
 * **Explicit CLI and TUI for side effects:** Playback, transport, queue management, volume, room grouping, sleep timers, OPML import, and YouTube fetching run through `ghostaudio` CLI verbs and a Bubble Tea TUI.
-* **Works out of the box with zero optional dependencies:** Run `--sonos=false` for 100% loopback Mac-only playback. Sonos LAN discovery, Apple Podcasts iCloud sync, `yt-dlp`, and cloud transcription are all cleanly optional.
+* **Works out of the box with zero Full Disk Access:** Run `--sonos=false` for 100% loopback Mac-only playback. Podcast subscriptions use standard OPML import and RSS feeds, and Sonos LAN discovery, `yt-dlp`, and cloud transcription are all cleanly optional.
 
 ## Quick Start
 

@@ -25,7 +25,6 @@ import (
 	"github.com/wjkoh/ghostaudio/internal/player"
 	"github.com/wjkoh/ghostaudio/internal/player/darwin"
 	"github.com/wjkoh/ghostaudio/internal/player/sonos"
-	"github.com/wjkoh/ghostaudio/internal/podcasts/apple"
 	"github.com/wjkoh/ghostaudio/internal/podcasts/opml"
 	"github.com/wjkoh/ghostaudio/internal/podcasts/rss"
 	"github.com/wjkoh/ghostaudio/internal/store"
@@ -134,28 +133,6 @@ func (s *Server) ScanAndPersist() (int, error) {
 		}
 	}
 	return n, nil
-}
-
-// SyncApplePodcasts performs a verified read-only snapshot sync from macOS
-// Apple Podcasts MTLibrary.sqlite into SQLite.
-func (s *Server) SyncApplePodcasts(dbPath string) (int, int, error) {
-	if s.store == nil {
-		return 0, 0, fmt.Errorf("store not initialized")
-	}
-	if dbPath == "" {
-		dbPath = apple.DefaultDBPath()
-	}
-	snap, err := apple.ReadSnapshot(dbPath)
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, sub := range snap.Subscriptions {
-		_ = s.store.UpsertSubscription(sub)
-	}
-	for _, ep := range snap.Episodes {
-		_ = s.store.UpsertEpisode(ep)
-	}
-	return len(snap.Subscriptions), len(snap.Episodes), nil
 }
 
 // DiscoverSonos queries LAN Sonos S2 rooms via SSDP multicast and falls back to
@@ -407,7 +384,6 @@ func (s *Server) ControlHandler() http.Handler {
 
 	mux.HandleFunc("POST /api/v1/subscribe", s.handleSubscribe)
 	mux.HandleFunc("POST /api/v1/import-opml", s.handleImportOPML)
-	mux.HandleFunc("POST /api/v1/sync-apple", s.handleSyncApple)
 	mux.HandleFunc("POST /api/v1/discover-sonos", s.handleDiscoverSonos)
 	mux.HandleFunc("POST /api/v1/fetch-yt", s.handleFetchYT)
 	mux.HandleFunc("POST /api/v1/transcribe", s.handleTranscribe)
@@ -484,15 +460,6 @@ func (s *Server) handleImportOPML(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"imported": len(feeds)})
-}
-
-func (s *Server) handleSyncApple(w http.ResponseWriter, r *http.Request) {
-	subs, eps, err := s.SyncApplePodcasts("")
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"subscriptions": subs, "episodes": eps})
 }
 
 func (s *Server) handleDiscoverSonos(w http.ResponseWriter, r *http.Request) {

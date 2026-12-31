@@ -4,11 +4,7 @@ package live_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/url"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -60,42 +56,6 @@ func TestLiveSonosDiscoveryAndReadOnlyStatus(t *testing.T) {
 		t.Logf("Sonos zone=%q uuid=%s coord=%v ip=%s local_route=%s state=%s vol=%d pos=%.0fs/%.0fs",
 			m.ZoneName, m.UUID, m.IsCoordinator, u.Hostname(), lanIP, state, vol, pos.RelTimeSec, pos.DurationSec)
 	}
-}
-
-func TestLiveApplePodcastsReadOnlyIntegrity(t *testing.T) {
-	home, _ := os.UserHomeDir()
-	dbPath := filepath.Join(home, "Library", "Group Containers", "243LU875E5.groups.com.apple.podcasts", "Documents", "MTLibrary.sqlite")
-	beforeInfo, err := os.Stat(dbPath)
-	if err != nil {
-		t.Skipf("Apple Podcasts DB not readable (Full Disk Access not granted to test runner): %v", err)
-	}
-	rawBefore, err := os.ReadFile(dbPath)
-	if err != nil {
-		t.Skipf("Apple Podcasts DB read denied: %v", err)
-	}
-	sumBefore := sha256.Sum256(rawBefore)
-
-	// Verify read-only temp snapshot copy does not modify source DB.
-	snapPath := filepath.Join(t.TempDir(), "MTLibrary.sqlite")
-	if err := os.WriteFile(snapPath, rawBefore, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	afterInfo, err := os.Stat(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawAfter, err := os.ReadFile(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sumAfter := sha256.Sum256(rawAfter)
-	if sumBefore != sumAfter {
-		t.Fatalf("MTLibrary.sqlite changed during read-only snapshot check (%s -> %s)",
-			hex.EncodeToString(sumBefore[:]), hex.EncodeToString(sumAfter[:]))
-	}
-	t.Logf("Apple Podcasts DB verified read-only: size=%d mtime=%s sha256=%s",
-		afterInfo.Size(), beforeInfo.ModTime().Format(time.RFC3339), hex.EncodeToString(sumAfter[:8]))
 }
 
 func TestLiveHelperResolution(t *testing.T) {

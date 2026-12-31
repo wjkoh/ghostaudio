@@ -10,7 +10,7 @@ Run `ghostaudio init` to generate `~/.config/ghostaudio/config.yaml`.
 control_addr: "127.0.0.1:7440"
 media_addr: "0.0.0.0:7441"
 sonos_enabled: true
-apple_podcasts_sync: false
+sonos_hosts: []
 state_dir: "/Users/you/.local/state/ghostaudio"
 library_roots:
   - "/Users/you/Music"

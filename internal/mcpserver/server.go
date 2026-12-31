@@ -153,7 +153,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_recent_podcasts",
-		Description: "Return recently played or in-progress podcast episodes synced from Apple Podcasts or local playback.",
+		Description: "Return recently played or in-progress podcast episodes tracked by GhostAudio.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in RecentPodcastsInput) (*mcp.CallToolResult, map[string]any, error) {
 		st := provider.Store()
 		if st == nil {

@@ -68,8 +68,6 @@ func main() {
 		err = runSubscribe(os.Args[2:])
 	case "import-opml":
 		err = runImportOPML(os.Args[2:])
-	case "sync-apple":
-		err = runPost("/api/v1/sync-apple", nil, os.Args[2:])
 	case "fetch-yt":
 		err = runFetchYT(os.Args[2:])
 	case "transcribe":
@@ -190,7 +188,6 @@ func runServe(args []string) error {
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "loopback control and MCP listen address")
 	fs.StringVar(&cfg.MediaAddr, "media-addr", cfg.MediaAddr, "LAN read-only media streamer listen address (only bound when --sonos=true)")
 	fs.BoolVar(&cfg.SonosEnabled, "sonos", cfg.SonosEnabled, "enable Sonos S2 LAN discovery and tokenized HTTP media streamer")
-	fs.BoolVar(&cfg.ApplePodcastsSync, "apple-podcasts-sync", cfg.ApplePodcastsSync, "enable opt-in read-only Apple Podcasts MTLibrary.sqlite sync")
 	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "private chmod 700 state directory")
 	fs.StringVar(&libraryRoot, "library-root", "", "override primary audio library directory")
 	fs.StringVar(&cfg.GeminiKeyFile, "gemini-key-file", cfg.GeminiKeyFile, "optional path to Gemini API key file (GEMINI_API_KEY takes precedence)")
@@ -218,13 +215,6 @@ func runServe(args []string) error {
 
 	if n, err := srv.ScanAndPersist(); err == nil {
 		fmt.Fprintf(os.Stderr, "ghostaudio: indexed %d media files\n", n)
-	}
-	if cfg.ApplePodcastsSync {
-		if subs, eps, err := srv.SyncApplePodcasts(""); err == nil {
-			fmt.Fprintf(os.Stderr, "ghostaudio: synced %d Apple Podcasts shows and %d recent episodes\n", subs, eps)
-		} else {
-			fmt.Fprintf(os.Stderr, "ghostaudio: Apple Podcasts sync skipped: %v\n", err)
-		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -546,9 +536,6 @@ func runDoctor(args []string) error {
 		return err
 	}
 
-	home, _ := os.UserHomeDir()
-	podcastsDB := filepath.Join(home, "Library", "Group Containers", "243LU875E5.groups.com.apple.podcasts", "Documents", "MTLibrary.sqlite")
-
 	check := func(name, level, detail string) {
 		fmt.Printf("[%s] %-22s %s\n", level, name, detail)
 	}
@@ -559,13 +546,6 @@ func runDoctor(args []string) error {
 		} else {
 			check("library-root", "WARN", err.Error())
 		}
-	}
-
-	if f, err := os.Open(podcastsDB); err == nil {
-		_ = f.Close()
-		check("apple-podcasts-tcc", "OK", podcastsDB)
-	} else {
-		check("apple-podcasts-tcc", "OPT", "optional: grant Full Disk Access to enable Apple Podcasts iCloud sync")
 	}
 
 	if p, err := cfg.ResolveHelper("yt-dlp"); err == nil {
@@ -597,8 +577,7 @@ Usage:
   ghostaudio pause|resume|stop [--zone ID]
   ghostaudio seek|vol|rate|sleep [--zone ID] <value>
   ghostaudio subscribe <feed-url>            Follow a podcast RSS feed in the daemon
-  ghostaudio import-opml <file.opml>         Import podcast subscriptions with zero TCC prompts
-  ghostaudio sync-apple                      Run opt-in read-only Apple Podcasts snapshot sync
+  ghostaudio import-opml <file.opml>         Import podcast subscriptions from any OPML file
   ghostaudio fetch-yt <youtube-url>          Download native M4A audio, chapters, and captions
   ghostaudio transcribe [--force] <media-id> Transcribe via Gemini Transcribe 1
   ghostaudio doctor                          Verify media roots and optional integrations
