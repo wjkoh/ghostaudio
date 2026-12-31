@@ -70,3 +70,22 @@ func TestParseZoneGroupState(t *testing.T) {
 		t.Fatalf("QueueURI = %q", got)
 	}
 }
+
+func TestParseRelTimeSSDPAndMimeHelpers(t *testing.T) {
+	if got := ParseRelTime("01:02:03"); got != 3723 {
+		t.Fatalf("ParseRelTime = %v, want 3723", got)
+	}
+	if got := ParseRelTime("NOT_IMPLEMENTED"); got != 0 {
+		t.Fatalf("ParseRelTime(NOT_IMPLEMENTED) = %v, want 0", got)
+	}
+	pkt := "HTTP/1.1 200 OK\r\nlocation: http://192.0.2.20:1400/xml/device_description.xml\r\nST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n"
+	if got := extractSSDPLocation(pkt); got != "http://192.0.2.20:1400/xml/device_description.xml" {
+		t.Fatalf("extractSSDPLocation = %q", got)
+	}
+	if got := guessMimeFromURL("http://192.0.2.10:7441/stream/t/book.m4b"); got != "audio/mp4" {
+		t.Fatalf("guessMimeFromURL(.m4b) = %q, want audio/mp4", got)
+	}
+	if _, err := ParseZoneGroupState("<invalid-xml"); err == nil {
+		t.Fatalf("expected error on malformed ZoneGroupState XML")
+	}
+}

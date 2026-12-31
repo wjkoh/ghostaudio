@@ -84,4 +84,55 @@ func TestResolveHelperFallsBackToBundledHelpersDir(t *testing.T) {
 	if got != fakeTool {
 		t.Fatalf("ResolveHelper = %q, want %q", got, fakeTool)
 	}
+	if _, err := cfg.ResolveHelper("ghostaudio-definitely-missing-binary"); err == nil {
+		t.Fatalf("expected error for missing helper")
+	}
+}
+
+func TestResolveGeminiAPIKeyPrecedence(t *testing.T) {
+	tmp := t.TempDir()
+	keyFile := filepath.Join(tmp, "gemini.key")
+	if err := os.WriteFile(keyFile, []byte("file-secret-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Default()
+	cfg.GeminiKeyFile = keyFile
+
+	t.Setenv("GEMINI_API_KEY", "")
+	key, src, err := cfg.ResolveGeminiAPIKey()
+	if err != nil || key != "file-secret-key" || src != keyFile {
+		t.Fatalf("file fallback = (%q, %q, %v), want file-secret-key", key, src, err)
+	}
+
+	t.Setenv("GEMINI_API_KEY", "env-secret-key")
+	key, src, err = cfg.ResolveGeminiAPIKey()
+	if err != nil || key != "env-secret-key" || src != "env:GEMINI_API_KEY" {
+		t.Fatalf("env precedence = (%q, %q, %v), want env-secret-key", key, src, err)
+	}
+
+	t.Setenv("GEMINI_API_KEY", "")
+	cfg.GeminiKeyFile = ""
+	if _, _, err := cfg.ResolveGeminiAPIKey(); err == nil {
+		t.Fatalf("expected error when neither env var nor key file is configured")
+	}
+}
+
+func TestQuietHoursDaytimeAndFullDay(t *testing.T) {
+	cfg := Default()
+	cfg.ZonePolicies["office"] = ZonePolicy{
+		QuietHours: QuietHours{Enabled: true, StartHour: 9, EndHour: 17},
+	}
+	cfg.ZonePolicies["silent"] = ZonePolicy{
+		QuietHours: QuietHours{Enabled: true, StartHour: 0, EndHour: 0},
+	}
+	if !cfg.InQuietHours("office", 12) || cfg.InQuietHours("office", 18) {
+		t.Fatalf("unexpected daytime quiet hours evaluation")
+	}
+	if !cfg.InQuietHours("silent", 14) {
+		t.Fatalf("start == end should treat all 24 hours as quiet")
+	}
+	if err := cfg.ValidateVolume("office", -1); err == nil {
+		t.Fatalf("expected error for negative volume")
+	}
 }

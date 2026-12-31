@@ -138,3 +138,89 @@ func TestRingBufferStressUnderGC(t *testing.T) {
 func TestListOutputDevicesDoesNotCrash(t *testing.T) {
 	_ = ListOutputDevices()
 }
+
+func writeSyntheticWAVWithRate(t *testing.T, path string, sampleRate int, durationSec float64) {
+	t.Helper()
+	const (
+		channels   = 2
+		bitsPerSmp = 24
+	)
+	bytesPerSmp := bitsPerSmp / 8
+	numFrames := int(durationSec * float64(sampleRate))
+	dataBytes := numFrames * channels * bytesPerSmp
+	buf := make([]byte, 44+dataBytes)
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataBytes))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1)
+	binary.LittleEndian.PutUint16(buf[22:24], channels)
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(sampleRate*channels*bytesPerSmp))
+	binary.LittleEndian.PutUint16(buf[32:34], uint16(channels*bytesPerSmp))
+	binary.LittleEndian.PutUint16(buf[34:36], bitsPerSmp)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataBytes))
+	for i := 0; i < numFrames; i++ {
+		val := int32(math.Sin(2*math.Pi*440.0*float64(i)/float64(sampleRate)) * 4000000.0)
+		off := 44 + i*6
+		buf[off] = byte(val)
+		buf[off+1] = byte(val >> 8)
+		buf[off+2] = byte(val >> 16)
+		buf[off+3] = byte(val)
+		buf[off+4] = byte(val >> 8)
+		buf[off+5] = byte(val >> 16)
+	}
+	if err := os.WriteFile(path, buf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHighRes24Bit192kHzProbeAndSlice(t *testing.T) {
+	tmp := t.TempDir()
+	hiRes := filepath.Join(tmp, "master_24_192.wav")
+	writeSyntheticWAVWithRate(t, hiRes, 192000, 1.5)
+
+	info, err := ProbeFile(hiRes)
+	if err != nil {
+		t.Fatalf("ProbeFile 24/192 failed: %v", err)
+	}
+	if info.SampleRateHz != 192000 || info.BitDepth != 24 || info.Channels != 2 {
+		t.Fatalf("unexpected 24/192 probe info: %+v", info)
+	}
+
+	sliced := filepath.Join(tmp, "master_slice.wav")
+	if err := SliceClip(hiRes, sliced, 0.25, 1.0); err != nil {
+		t.Fatalf("SliceClip 24/192 failed: %v", err)
+	}
+	sInfo, err := ProbeFile(sliced)
+	if err != nil {
+		t.Fatalf("ProbeFile sliced failed: %v", err)
+	}
+	if math.Abs(sInfo.DurationSec-0.75) > 0.05 {
+		t.Fatalf("sliced duration = %.3f, want ~0.75", sInfo.DurationSec)
+	}
+}
+
+func TestDarwinPlayerStateLifecycle(t *testing.T) {
+	p, err := NewPlayer("mac-test", "Mac Test")
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	defer p.Close()
+
+	if err := p.SetVolume(t.Context(), 55); err != nil {
+		t.Fatalf("SetVolume: %v", err)
+	}
+	if err := p.SetRate(t.Context(), 1.5); err != nil {
+		t.Fatalf("SetRate: %v", err)
+	}
+	st, err := p.Status(t.Context())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.State != "STOPPED" || st.Volume != 55 || math.Abs(st.Rate-1.5) > 0.01 {
+		t.Fatalf("unexpected player status: %+v", st)
+	}
+}

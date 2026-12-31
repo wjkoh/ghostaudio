@@ -83,6 +83,17 @@ func (s *Server) Close() {
 // Catalog exposes the scanned local consumed-media catalog.
 func (s *Server) Catalog() *library.Catalog { return s.catalog }
 
+// RegisterZone registers a ZonePlayer (such as a Sonos room or test double)
+// under its normalized zone ID.
+func (s *Server) RegisterZone(p player.ZonePlayer) {
+	if p == nil {
+		return
+	}
+	s.mu.Lock()
+	s.zones[normalizeZoneID(p.ID())] = p
+	s.mu.Unlock()
+}
+
 // ClipsDir returns the private scratch directory for extracted MCP audio clips.
 func (s *Server) ClipsDir() string {
 	return filepath.Join(s.cfg.StateDir, "clips")

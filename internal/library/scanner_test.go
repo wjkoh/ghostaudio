@@ -74,3 +74,39 @@ func TestCatalogScanSearchAndExclusions(t *testing.T) {
 		t.Fatalf("expected 1 non-Sonos hi-res master, got: %+v", masters)
 	}
 }
+
+func TestReadFLACBitDepthAndClassification(t *testing.T) {
+	tmp := t.TempDir()
+	// Minimal valid 26-byte FLAC + STREAMINFO prefix encoding 24 bits-per-sample
+	// (bps-1 = 23 = 0b10111 -> byte 20 bit 0 = 1, byte 21 bits 7..4 = 0b0111).
+	flac24 := make([]byte, 26)
+	copy(flac24[0:4], "fLaC")
+	flac24[4] = 0x00 // STREAMINFO block
+	flac24[20] = 0x01
+	flac24[21] = 0x70
+	p24 := filepath.Join(tmp, "hi24.flac")
+	if err := os.WriteFile(p24, flac24, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFLACBitDepth(p24); got != 24 {
+		t.Fatalf("readFLACBitDepth(24-bit) = %d, want 24", got)
+	}
+
+	notFlac := filepath.Join(tmp, "plain.txt")
+	if err := os.WriteFile(notFlac, []byte("not-a-flac-file-at-all-123456"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFLACBitDepth(notFlac); got != 0 {
+		t.Fatalf("readFLACBitDepth(non-flac) = %d, want 0", got)
+	}
+
+	if got := classifySource("/lib/audiobooks/book.m4b", "/lib", false, ".m4b"); got != "audiobook" {
+		t.Fatalf("classifySource audiobook = %q", got)
+	}
+	if got := classifySource("/lib/podcasts/ep1.mp3", "/lib", false, ".mp3"); got != "podcast" {
+		t.Fatalf("classifySource podcast = %q", got)
+	}
+	if got := classifySource("/lib/youtube/talk.m4a", "/lib", false, ".m4a"); got != "youtube" {
+		t.Fatalf("classifySource youtube = %q", got)
+	}
+}
