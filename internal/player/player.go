@@ -23,3 +23,11 @@ type ZonePlayer interface {
 	SetSleepTimer(ctx context.Context, duration time.Duration) error
 	Status(ctx context.Context) (api.ZoneStatus, error)
 }
+
+// LANStreamer is an optional interface implemented by networked ZonePlayers
+// (such as Sonos S2 rooms) that pull audio from GhostAudio's tokenized LAN
+// HTTP media server instead of reading local filesystem paths directly.
+type LANStreamer interface {
+	SpeakerHost() string
+	SetActiveMedia(mediaID, title, artist, streamURL string)
+}

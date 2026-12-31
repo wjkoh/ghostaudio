@@ -12,21 +12,31 @@ import (
 	"sync"
 
 	"github.com/wjkoh/ghostaudio/internal/api"
+	"github.com/wjkoh/ghostaudio/internal/codec"
 	"github.com/wjkoh/ghostaudio/internal/config"
-	"github.com/wjkoh/ghostaudio/internal/player/darwin"
 )
 
 // Catalog holds indexed local consumed media items with thread-safe search and lookup.
 type Catalog struct {
 	cfg   config.Config
+	codec codec.Codec
 	mu    sync.RWMutex
 	items map[string]api.MediaItem
 }
 
-// NewCatalog creates an empty catalog bound to cfg.
+// NewCatalog creates an empty catalog bound to cfg using the platform default Codec.
 func NewCatalog(cfg config.Config) *Catalog {
+	return NewCatalogWithCodec(cfg, codec.Default())
+}
+
+// NewCatalogWithCodec creates a catalog backed by a caller-supplied Codec.
+func NewCatalogWithCodec(cfg config.Config, c codec.Codec) *Catalog {
+	if c == nil {
+		c = codec.Default()
+	}
 	return &Catalog{
 		cfg:   cfg,
+		codec: c,
 		items: make(map[string]api.MediaItem),
 	}
 }
@@ -100,7 +110,7 @@ func (c *Catalog) inspectFile(path, root string, isMaster bool) (api.MediaItem, 
 	}
 	id := stableMediaID(abs)
 
-	info, err := darwin.ProbeFile(abs)
+	info, err := c.codec.ProbeFile(abs)
 	if err != nil {
 		return api.MediaItem{}, false
 	}
@@ -118,7 +128,7 @@ func (c *Catalog) inspectFile(path, root string, isMaster bool) (api.MediaItem, 
 
 	var chapters []api.Chapter
 	if ext == ".m4b" || ext == ".m4a" {
-		chapters = darwin.ReadChapters(abs)
+		chapters = c.codec.ReadChapters(abs)
 	}
 
 	sonosOK := !isMaster && info.SampleRateHz > 0 && info.SampleRateHz <= 48000 && info.BitDepth <= 24

@@ -11,11 +11,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/wjkoh/ghostaudio/internal/api"
-	"github.com/wjkoh/ghostaudio/internal/library"
+	"github.com/wjkoh/ghostaudio/internal/codec"
 	"github.com/wjkoh/ghostaudio/internal/player/darwin"
 	"github.com/wjkoh/ghostaudio/internal/podcasts/itunes"
 	"github.com/wjkoh/ghostaudio/internal/podcasts/rss"
 	"github.com/wjkoh/ghostaudio/internal/store"
+	"github.com/wjkoh/ghostaudio/internal/transcribe"
 )
 
 const (
@@ -23,11 +24,25 @@ const (
 	MaxInlineClipBytes = 4 * 1024 * 1024
 )
 
-// Provider supplies live daemon state, SQLite FTS5 store, and clip registration
-// to the strictly read-only Streamable HTTP MCP server.
+// CatalogReader is the consumer-defined read-only catalog interface required by MCP tools.
+type CatalogReader interface {
+	Get(id string) (api.MediaItem, bool)
+	Search(query, sourceType string, sonosOnly bool, limit int) []api.MediaItem
+}
+
+// TranscriptStore is the consumer-defined read-only store interface required by MCP tools.
+type TranscriptStore interface {
+	GetBookmark(mediaID string) (float64, bool, error)
+	RecentEpisodes(limit int) ([]store.Episode, error)
+	SearchTranscripts(query, mediaID string, limit int) ([]store.TranscriptMatch, error)
+	TranscriptWindow(mediaID string, centerSec, windowSec float64) ([]transcribe.Segment, error)
+}
+
+// Provider supplies live daemon state, read-only catalog/store interfaces, and
+// clip registration to the strictly read-only Streamable HTTP MCP server.
 type Provider interface {
-	Catalog() *library.Catalog
-	Store() *store.Store
+	CatalogReader() CatalogReader
+	TranscriptStore() TranscriptStore
 	ZoneStatuses(ctx context.Context) []api.ZoneStatus
 	ClipsDir() string
 	RegisterClipStream(clipID, clipPath string) (string, error)
@@ -131,7 +146,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		Name:        "search_library",
 		Description: "Search cataloged local FLAC music, hi-res masters, M4B audiobooks, podcasts, and YouTube audio tracks.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in SearchLibraryInput) (*mcp.CallToolResult, map[string]any, error) {
-		items := provider.Catalog().Search(in.Query, in.SourceType, in.SonosOnly, in.Limit)
+		items := provider.CatalogReader().Search(in.Query, in.SourceType, in.SonosOnly, in.Limit)
 		return nil, map[string]any{"count": len(items), "items": items}, nil
 	})
 
@@ -139,11 +154,11 @@ func NewHandler(version string, provider Provider) http.Handler {
 		Name:        "get_media_details",
 		Description: "Return full metadata, codec profile, chapter list, bookmark, and transcript status for one media_id.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in GetMediaDetailsInput) (*mcp.CallToolResult, api.MediaItem, error) {
-		item, ok := provider.Catalog().Get(in.MediaID)
+		item, ok := provider.CatalogReader().Get(in.MediaID)
 		if !ok {
 			return nil, api.MediaItem{}, fmt.Errorf("media_id %q not found", in.MediaID)
 		}
-		if st := provider.Store(); st != nil {
+		if st := provider.TranscriptStore(); st != nil {
 			if pos, ok, err := st.GetBookmark(item.ID); err == nil && ok {
 				item.BookmarkSec = pos
 			}
@@ -155,7 +170,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		Name:        "get_recent_podcasts",
 		Description: "Return recently played or in-progress podcast episodes tracked by GhostAudio.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in RecentPodcastsInput) (*mcp.CallToolResult, map[string]any, error) {
-		st := provider.Store()
+		st := provider.TranscriptStore()
 		if st == nil {
 			return nil, map[string]any{"count": 0, "episodes": []store.Episode{}}, nil
 		}
@@ -192,7 +207,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		Name:        "search_transcripts",
 		Description: "Search indexed transcripts across podcasts, YouTube audio, and audiobooks using bilingual unicode61 and trigram FTS5.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in SearchTranscriptsInput) (*mcp.CallToolResult, map[string]any, error) {
-		st := provider.Store()
+		st := provider.TranscriptStore()
 		if st == nil {
 			return nil, map[string]any{"count": 0, "matches": []store.TranscriptMatch{}}, nil
 		}
@@ -207,7 +222,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		Name:        "get_transcript_context",
 		Description: "Fetch a narrow timestamped transcript window around center_sec or an active zone playhead.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TranscriptContextInput) (*mcp.CallToolResult, map[string]any, error) {
-		st := provider.Store()
+		st := provider.TranscriptStore()
 		if st == nil {
 			return nil, nil, fmt.Errorf("transcript store not initialized")
 		}
@@ -232,7 +247,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		if mediaID == "" {
 			return nil, nil, fmt.Errorf("provide media_id or an active zone_id")
 		}
-		if item, ok := provider.Catalog().Get(mediaID); ok {
+		if item, ok := provider.CatalogReader().Get(mediaID); ok {
 			if zoneTitle == "" {
 				zoneTitle = item.Title
 			}
@@ -279,7 +294,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 		Name:        "extract_clip_by_transcript",
 		Description: "Search bilingual FTS5 transcripts for query, snap to segment bounds with optional padding, and slice the matching audio clip natively.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in ExtractClipByTranscriptInput) (*mcp.CallToolResult, ExtractClipOutput, error) {
-		st := provider.Store()
+		st := provider.TranscriptStore()
 		if st == nil {
 			return nil, ExtractClipOutput{}, fmt.Errorf("transcript store not initialized")
 		}
@@ -291,7 +306,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 			return nil, ExtractClipOutput{}, fmt.Errorf("no transcript match for query %q", in.Query)
 		}
 		m := matches[0]
-		item, ok := provider.Catalog().Get(m.MediaID)
+		item, ok := provider.CatalogReader().Get(m.MediaID)
 		if !ok {
 			return nil, ExtractClipOutput{}, fmt.Errorf("matched media_id %q is not in local catalog", m.MediaID)
 		}
@@ -319,7 +334,7 @@ func NewHandler(version string, provider Provider) http.Handler {
 }
 
 func sliceAndReturnClip(provider Provider, mediaID string, startSec, endSec float64, format string, includeInline bool, matchedText, speaker string) (*mcp.CallToolResult, ExtractClipOutput, error) {
-	item, ok := provider.Catalog().Get(mediaID)
+	item, ok := provider.CatalogReader().Get(mediaID)
 	if !ok {
 		return nil, ExtractClipOutput{}, fmt.Errorf("media_id %q not found", mediaID)
 	}
@@ -345,7 +360,7 @@ func sliceAndReturnClip(provider Provider, mediaID string, startSec, endSec floa
 	}
 	clipID := fmt.Sprintf("%s-%d-%d", item.ID, int(startSec*1000), int(endSec*1000))
 	outPath := filepath.Join(clipsDir, clipID+"."+fmtNorm)
-	if err := darwin.SliceClip(item.Path, outPath, startSec, endSec); err != nil {
+	if err := codec.Default().SliceClip(item.Path, outPath, startSec, endSec); err != nil {
 		return nil, ExtractClipOutput{}, err
 	}
 	stat, err := os.Stat(outPath)

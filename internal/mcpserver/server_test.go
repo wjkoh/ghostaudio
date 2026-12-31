@@ -24,8 +24,8 @@ type fakeProvider struct {
 	clipsDir string
 }
 
-func (f *fakeProvider) Catalog() *library.Catalog { return f.cat }
-func (f *fakeProvider) Store() *store.Store       { return f.st }
+func (f *fakeProvider) CatalogReader() CatalogReader     { return f.cat }
+func (f *fakeProvider) TranscriptStore() TranscriptStore { return f.st }
 func (f *fakeProvider) ZoneStatuses(_ context.Context) []api.ZoneStatus {
 	var mid string
 	if items := f.cat.List(); len(items) > 0 {

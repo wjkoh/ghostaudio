@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/wjkoh/ghostaudio/internal/api"
-	"github.com/wjkoh/ghostaudio/internal/player/darwin"
+	"github.com/wjkoh/ghostaudio/internal/codec"
 )
 
 const (
@@ -32,6 +32,7 @@ type GeminiClient struct {
 	BaseURL        string
 	Model          string
 	HTTP           *http.Client
+	Codec          codec.Codec
 	SkipTranscode  bool // for tests passing tiny fixtures directly
 	MaxChunkSec    float64
 	RetryBaseDelay time.Duration
@@ -45,10 +46,18 @@ func NewGeminiClient(apiKey string) *GeminiClient {
 		BaseURL:        DefaultGeminiBaseURL,
 		Model:          DefaultGeminiModel,
 		HTTP:           &http.Client{Timeout: 10 * time.Minute},
+		Codec:          codec.Default(),
 		MaxChunkSec:    DefaultMaxChunkSec,
 		RetryBaseDelay: 500 * time.Millisecond,
 		PollInterval:   1 * time.Second,
 	}
+}
+
+func (g *GeminiClient) audioCodec() codec.Codec {
+	if g.Codec != nil {
+		return g.Codec
+	}
+	return codec.Default()
 }
 
 func (g *GeminiClient) Name() string { return g.modelName() }
@@ -72,7 +81,8 @@ func (g *GeminiClient) TranscribeFile(ctx context.Context, audioPath string, opt
 		return g.transcribeUploadedFile(ctx, audioPath, "audio/mp4", 0, 0, opts)
 	}
 
-	info, probeErr := darwin.ProbeFile(audioPath)
+	ac := g.audioCodec()
+	info, probeErr := ac.ProbeFile(audioPath)
 	if probeErr != nil || info.DurationSec <= 0 {
 		return g.transcribeUploadedFile(ctx, audioPath, guessAudioMIME(audioPath), 0, 0, opts)
 	}
@@ -80,7 +90,7 @@ func (g *GeminiClient) TranscribeFile(ctx context.Context, audioPath string, opt
 	var chapters []api.Chapter
 	ext := strings.ToLower(filepath.Ext(audioPath))
 	if ext == ".m4b" || ext == ".m4a" {
-		chapters = darwin.ReadChapters(audioPath)
+		chapters = ac.ReadChapters(audioPath)
 	}
 	chunks := planChunks(info.DurationSec, chapters, g.maxChunkSec())
 
@@ -95,7 +105,7 @@ func (g *GeminiClient) TranscribeFile(ctx context.Context, audioPath string, opt
 		compact := filepath.Join(tmpDir, fmt.Sprintf("chunk_%03d.m4a", i))
 		uploadPath := audioPath
 		mimeType := guessAudioMIME(audioPath)
-		if err := darwin.TranscodeSpeech16kMonoAAC(audioPath, compact, ch.StartSec, ch.EndSec); err == nil {
+		if err := ac.TranscodeSpeech16kMonoAAC(audioPath, compact, ch.StartSec, ch.EndSec); err == nil {
 			uploadPath = compact
 			mimeType = "audio/mp4"
 		} else if len(chunks) > 1 {
