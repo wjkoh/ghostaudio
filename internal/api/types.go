@@ -19,6 +19,7 @@ type ZoneStatus struct {
 	Rate                float64 `json:"rate"`
 	RepeatPass          int     `json:"repeat_pass,omitempty"`
 	RepeatTotal         int     `json:"repeat_total,omitempty"`
+	RepeatQueue         bool    `json:"repeat_queue,omitempty"`
 	QueueLen            int     `json:"queue_len,omitempty"`
 	SleepTimerRemaining string  `json:"sleep_timer_remaining,omitempty"`
 	CoordinatorID       string  `json:"coordinator_id,omitempty"`

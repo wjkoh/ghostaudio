@@ -45,6 +45,7 @@ type Server struct {
 	activeMedia        map[string]activeZoneMedia // zone_id -> active catalog media metadata
 	interrupted        map[string]api.QueueItem   // zone_id -> last externally interrupted item for resume
 	queues             map[string][]api.QueueItem // zone_id -> pending FIFO tracks
+	repeatQueue        map[string]bool            // zone_id -> loop completed tracks back to tail of queue
 	repeatCancel       map[string]context.CancelFunc
 	repeatGen          uint64
 	repeatPollInterval time.Duration
@@ -98,9 +99,18 @@ func New(cfg config.Config, version string) (*Server, error) {
 		activeMedia:        make(map[string]activeZoneMedia),
 		interrupted:        make(map[string]api.QueueItem),
 		queues:             make(map[string][]api.QueueItem),
+		repeatQueue:        make(map[string]bool),
 		repeatCancel:       make(map[string]context.CancelFunc),
 		repeatPollInterval: 2 * time.Second,
 		localPlayer:        localPl,
+	}
+	if st != nil {
+		if persistedQueues, err := st.LoadAllZoneQueues(); err == nil {
+			srv.queues = persistedQueues
+		}
+		if persistedRepeat, err := st.LoadAllZoneRepeatQueue(); err == nil {
+			srv.repeatQueue = persistedRepeat
+		}
 	}
 	srv.mcpHandler = mcpserver.NewHandler(version, srv)
 	return srv, nil
@@ -284,6 +294,12 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 			queueLens[k] = len(q)
 		}
 	}
+	repeatQueues := make(map[string]bool, len(s.repeatQueue))
+	for k, v := range s.repeatQueue {
+		if v {
+			repeatQueues[k] = true
+		}
+	}
 	s.mu.RUnlock()
 
 	out := make([]api.ZoneStatus, 0, len(players))
@@ -315,6 +331,9 @@ func (s *Server) ZoneStatuses(ctx context.Context) []api.ZoneStatus {
 		}
 		if qLen := queueLens[st.ZoneID]; qLen > 0 {
 			st.QueueLen = qLen
+		}
+		if repeatQueues[st.ZoneID] {
+			st.RepeatQueue = true
 		}
 		if st.MediaID != "" {
 			if item, ok := s.catalog.Get(st.MediaID); ok {
@@ -428,6 +447,7 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("GET /api/v1/queue", s.handleQueueGet)
 	mux.HandleFunc("POST /api/v1/queue/add", s.handleQueueAdd)
 	mux.HandleFunc("POST /api/v1/queue/clear", s.handleQueueClear)
+	mux.HandleFunc("POST /api/v1/queue/repeat", s.handleQueueRepeat)
 	mux.HandleFunc("POST /api/v1/next", s.handleNext)
 	mux.HandleFunc("POST /api/v1/group", s.handleGroup)
 	mux.HandleFunc("POST /api/v1/ungroup", s.handleUngroup)

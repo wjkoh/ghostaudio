@@ -222,8 +222,8 @@ Usage:
   ghostaudio serve [flags]                   Start loopback control + MCP + optional Sonos LAN daemon
   ghostaudio tui                             Launch interactive Bubble Tea TUI client
   ghostaudio status|zones|scan               Inspect active zones or rescan media roots
-  ghostaudio play [--zone ID] [--repeat N] [--album NAME] <path|--media-id ID>
-  ghostaudio queue <list|add|clear> [flags]  Manage per-zone playback queues
+  ghostaudio play [--zone ID] [--repeat N] [--repeat-queue] [--album NAME] <path|--media-id ID>
+  ghostaudio queue <list|add|clear|repeat> [flags]  Manage per-zone playback queues and queue repeat
   ghostaudio next [--zone ID]                Skip to the next queued track
   ghostaudio group <zone> --with <coord>     Hardware-sync a Sonos room onto a coordinator
   ghostaudio ungroup <zone>                  Detach a grouped Sonos room into standalone mode

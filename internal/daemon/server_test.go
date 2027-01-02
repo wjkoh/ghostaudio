@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -906,7 +907,15 @@ func TestExternalTakeoverSavesBookmarkAndResumes(t *testing.T) {
 	}
 
 	// History records interrupted event with exact position and reason.
-	recHist := do(http.MethodGet, "/api/v1/history?limit=5", "")
+	var recHist *httptest.ResponseRecorder
+	histDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(histDeadline) {
+		recHist = do(http.MethodGet, "/api/v1/history?limit=5", "")
+		if strings.Contains(recHist.Body.String(), `"event_type":"interrupted"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if !strings.Contains(recHist.Body.String(), `"event_type":"interrupted"`) || !strings.Contains(recHist.Body.String(), `"position_sec":425.5`) {
 		t.Fatalf("expected interrupted event in history, got: %s", recHist.Body.String())
 	}
@@ -924,5 +933,95 @@ func TestExternalTakeoverSavesBookmarkAndResumes(t *testing.T) {
 	lr.mu.Unlock()
 	if gotPos != 425.5 {
 		t.Fatalf("expected resumed playhead at 425.5, got %v", gotPos)
+	}
+}
+
+func TestRepeatQueueLoopsAndPersistsAcrossRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	libDir := t.TempDir()
+	f1 := filepath.Join(libDir, "01-track.mp3")
+	f2 := filepath.Join(libDir, "02-track.mp3")
+	if err := os.WriteFile(f1, []byte("fake-audio-1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte("fake-audio-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.StateDir = stateDir
+	cfg.LibraryRoots = []string{libDir}
+	cfg.SonosEnabled = true
+
+	srv, err := New(cfg, "test")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.repeatPollInterval = 15 * time.Millisecond
+	office := &fakeZonePlayer{id: "office", name: "Office", kind: "darwin"}
+	srv.RegisterZone(office)
+
+	do := func(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://127.0.0.1:7440"+path, strings.NewReader(body))
+		req.Host = "127.0.0.1:7440"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	h := srv.ControlHandler()
+	// Enable repeat_queue on office and enqueue f2 while playing f1.
+	if rec := do(h, http.MethodPost, "/api/v1/queue/repeat", `{"zone_id":"office","enabled":true}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/queue/repeat = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(h, http.MethodPost, "/api/v1/play", fmt.Sprintf(`{"zone_id":"office","path":%q,"repeat_queue":true}`, f1)); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/play = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(h, http.MethodPost, "/api/v1/queue/add", fmt.Sprintf(`{"zone_id":"office","path":%q}`, f2)); rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/queue/add = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Simulate natural end of f1 -> daemon should advance to f2 AND recycle f1 to the back of the queue!
+	time.Sleep(40 * time.Millisecond)
+	office.mu.Lock()
+	office.state = "STOPPED"
+	office.posSec = 0
+	office.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		office.mu.Lock()
+		calls := office.playCalls
+		office.mu.Unlock()
+		if calls >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	office.mu.Lock()
+	gotCalls := office.playCalls
+	office.mu.Unlock()
+	if gotCalls < 2 {
+		t.Fatalf("expected repeat_queue advance to play second track, got playCalls=%d", gotCalls)
+	}
+
+	// Verify f1 was recycled to the persisted queue.
+	qRec := do(h, http.MethodGet, "/api/v1/queue?zone_id=office", "")
+	if !strings.Contains(qRec.Body.String(), `"repeat_queue":true`) || !strings.Contains(qRec.Body.String(), "01-track.mp3") {
+		t.Fatalf("expected 01-track.mp3 recycled to tail of repeat_queue, got: %s", qRec.Body.String())
+	}
+	srv.Close()
+
+	// Restart server from the same StateDir and confirm queue + repeat_queue survived!
+	srv2, err := New(cfg, "test")
+	if err != nil {
+		t.Fatalf("New after restart: %v", err)
+	}
+	defer srv2.Close()
+	srv2.RegisterZone(&fakeZonePlayer{id: "office", name: "Office", kind: "darwin"})
+	qRec2 := do(srv2.ControlHandler(), http.MethodGet, "/api/v1/queue?zone_id=office", "")
+	if !strings.Contains(qRec2.Body.String(), `"repeat_queue":true`) || !strings.Contains(qRec2.Body.String(), "01-track.mp3") {
+		t.Fatalf("expected persisted queue + repeat_queue after restart, got: %s", qRec2.Body.String())
 	}
 }

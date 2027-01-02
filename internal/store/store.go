@@ -194,6 +194,24 @@ CREATE TABLE IF NOT EXISTS inbox_requests (
 	status TEXT NOT NULL DEFAULT 'pending',
 	created_at INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS zone_queues (
+	zone_id TEXT NOT NULL,
+	position INTEGER NOT NULL,
+	media_id TEXT NOT NULL DEFAULT '',
+	path TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	artist TEXT NOT NULL DEFAULT '',
+	start_sec REAL NOT NULL DEFAULT 0,
+	repeat_count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (zone_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS zone_queue_settings (
+	zone_id TEXT PRIMARY KEY,
+	repeat_queue INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("apply sqlite schema: %w", err)
@@ -222,6 +240,96 @@ func (s *Store) GetBookmark(mediaID string) (float64, bool, error) {
 		return 0, false, err
 	}
 	return pos, true, nil
+}
+
+// ReplaceZoneQueue persists the ordered pending queue for zoneID atomically.
+func (s *Store) ReplaceZoneQueue(zoneID string, items []api.QueueItem) error {
+	zoneID = strings.TrimSpace(zoneID)
+	if zoneID == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM zone_queues WHERE zone_id = ?`, zoneID); err != nil {
+		return err
+	}
+	for i, it := range items {
+		if _, err := tx.Exec(`
+			INSERT INTO zone_queues(zone_id, position, media_id, path, title, artist, start_sec, repeat_count)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		`, zoneID, i, it.MediaID, it.Path, it.Title, it.Artist, it.StartSec, it.Repeat); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// LoadAllZoneQueues restores all persisted zone playback queues in order.
+func (s *Store) LoadAllZoneQueues() (map[string][]api.QueueItem, error) {
+	rows, err := s.db.Query(`
+		SELECT zone_id, media_id, path, title, artist, start_sec, repeat_count
+		FROM zone_queues
+		ORDER BY zone_id ASC, position ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string][]api.QueueItem)
+	for rows.Next() {
+		var zoneID string
+		var it api.QueueItem
+		if err := rows.Scan(&zoneID, &it.MediaID, &it.Path, &it.Title, &it.Artist, &it.StartSec, &it.Repeat); err != nil {
+			return nil, err
+		}
+		out[zoneID] = append(out[zoneID], it)
+	}
+	return out, rows.Err()
+}
+
+// SetZoneRepeatQueue persists whether zoneID cycles finished tracks to the tail of its queue.
+func (s *Store) SetZoneRepeatQueue(zoneID string, enabled bool) error {
+	zoneID = strings.TrimSpace(zoneID)
+	if zoneID == "" {
+		return nil
+	}
+	val := 0
+	if enabled {
+		val = 1
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO zone_queue_settings(zone_id, repeat_queue, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(zone_id) DO UPDATE SET repeat_queue=excluded.repeat_queue, updated_at=excluded.updated_at
+	`, zoneID, val, time.Now().Unix())
+	return err
+}
+
+// LoadAllZoneRepeatQueue restores persisted repeat_queue flags per zone.
+func (s *Store) LoadAllZoneRepeatQueue() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT zone_id, repeat_queue FROM zone_queue_settings WHERE repeat_queue != 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var zoneID string
+		var flag int
+		if err := rows.Scan(&zoneID, &flag); err != nil {
+			return nil, err
+		}
+		if flag != 0 {
+			out[zoneID] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 // UpsertMedia persists a catalog MediaItem and its chapters.

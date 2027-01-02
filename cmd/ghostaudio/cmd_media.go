@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/wjkoh/ghostaudio/internal/config"
@@ -22,7 +23,7 @@ func runPlay(args []string) error {
 	var zoneID, mediaID, album string
 	var startSec float64
 	var repeat int
-	var force bool
+	var force, repeatQueue bool
 	fs := flag.NewFlagSet("play", flag.ContinueOnError)
 	fs.StringVar(&cfg.ControlAddr, "control-addr", cfg.ControlAddr, "daemon control address")
 	fs.StringVar(&zoneID, "zone", "mac-local", "target zone ID")
@@ -30,6 +31,7 @@ func runPlay(args []string) error {
 	fs.StringVar(&album, "album", "", "catalog album name to play and queue in order")
 	fs.Float64Var(&startSec, "start", 0, "start offset in seconds")
 	fs.IntVar(&repeat, "repeat", 1, "total full plays (e.g. 2 plays twice, -1 loops until stopped)")
+	fs.BoolVar(&repeatQueue, "repeat-queue", false, "loop the entire zone queue continuously until cleared or stopped")
 	fs.BoolVar(&force, "force", false, "override quiet-hours guardrail")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -38,7 +40,7 @@ func runPlay(args []string) error {
 	if fs.NArg() > 0 {
 		path = fs.Arg(0)
 	}
-	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/play", map[string]any{
+	payload := map[string]any{
 		"zone_id":   zoneID,
 		"media_id":  mediaID,
 		"album":     album,
@@ -46,13 +48,17 @@ func runPlay(args []string) error {
 		"start_sec": startSec,
 		"repeat":    repeat,
 		"force":     force,
-	})
+	}
+	if repeatQueue {
+		payload["repeat_queue"] = true
+	}
+	return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/play", payload)
 }
 
 func runQueue(args []string) error {
 	sub := "list"
 	rest := args
-	if len(args) > 0 && (args[0] == "list" || args[0] == "add" || args[0] == "clear") {
+	if len(args) > 0 && (args[0] == "list" || args[0] == "add" || args[0] == "clear" || args[0] == "repeat") {
 		sub = args[0]
 		rest = args[1:]
 	}
@@ -77,6 +83,24 @@ func runQueue(args []string) error {
 		return doRequest(http.MethodGet, cfg.ControlAddr, "/api/v1/queue?zone_id="+zoneID, nil)
 	case "clear":
 		return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/queue/clear", map[string]any{"zone_id": zoneID})
+	case "repeat":
+		if fs.NArg() < 1 {
+			return fmt.Errorf("usage: ghostaudio queue repeat [--zone ID] <on|off>")
+		}
+		v := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		var enabled bool
+		switch v {
+		case "on", "true", "1", "yes":
+			enabled = true
+		case "off", "false", "0", "no":
+			enabled = false
+		default:
+			return fmt.Errorf("invalid repeat value %q (use on or off)", fs.Arg(0))
+		}
+		return doRequest(http.MethodPost, cfg.ControlAddr, "/api/v1/queue/repeat", map[string]any{
+			"zone_id": zoneID,
+			"enabled": enabled,
+		})
 	case "add":
 		var path string
 		if fs.NArg() > 0 {
@@ -91,7 +115,7 @@ func runQueue(args []string) error {
 			"repeat":    repeat,
 		})
 	default:
-		return fmt.Errorf("usage: ghostaudio queue <list|add|clear> [--zone ID]")
+		return fmt.Errorf("usage: ghostaudio queue <list|add|clear|repeat> [--zone ID]")
 	}
 }
 

@@ -23,13 +23,14 @@ import (
 
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ZoneID   string  `json:"zone_id"`
-		MediaID  string  `json:"media_id"`
-		Path     string  `json:"path"`
-		Album    string  `json:"album"`
-		StartSec float64 `json:"start_sec"`
-		Repeat   int     `json:"repeat"`
-		Force    bool    `json:"force"`
+		ZoneID      string  `json:"zone_id"`
+		MediaID     string  `json:"media_id"`
+		Path        string  `json:"path"`
+		Album       string  `json:"album"`
+		StartSec    float64 `json:"start_sec"`
+		Repeat      int     `json:"repeat"`
+		RepeatQueue *bool   `json:"repeat_queue,omitempty"`
+		Force       bool    `json:"force"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -81,10 +82,28 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if len(rest) > 0 {
+	if req.RepeatQueue != nil {
 		s.mu.Lock()
-		s.queues[p.ID()] = rest
+		if *req.RepeatQueue {
+			s.repeatQueue[p.ID()] = true
+		} else {
+			delete(s.repeatQueue, p.ID())
+		}
 		s.mu.Unlock()
+		if s.store != nil {
+			_ = s.store.SetZoneRepeatQueue(p.ID(), *req.RepeatQueue)
+		}
+	}
+
+	if strings.TrimSpace(req.Album) != "" || len(rest) > 0 {
+		s.mu.Lock()
+		if len(rest) > 0 {
+			s.queues[p.ID()] = rest
+		} else {
+			delete(s.queues, p.ID())
+		}
+		s.mu.Unlock()
+		s.persistZoneQueue(p.ID(), rest)
 	}
 
 	resp, statusCode, err := s.startQueueItem(r.Context(), p, first)
@@ -95,6 +114,11 @@ func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	if len(rest) > 0 {
 		resp["queued"] = len(rest)
 	}
+	s.mu.RLock()
+	if s.repeatQueue[p.ID()] {
+		resp["repeat_queue"] = true
+	}
+	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -405,8 +429,15 @@ func (s *Server) startZoneWatcher(
 					DurationSec: dur,
 				})
 
-				// Pop and start next queued item if any.
-				nextItem, hasNext := s.popNextQueueItem(zoneID, gen)
+				// Pop and start next queued item if any; when repeat_queue is enabled, recycle finished item to the tail first.
+				finishedItem := api.QueueItem{
+					MediaID: mediaID,
+					Path:    targetPath,
+					Title:   title,
+					Artist:  artist,
+					Repeat:  1,
+				}
+				nextItem, hasNext := s.popNextQueueItem(zoneID, gen, &finishedItem)
 				if !hasNext {
 					return
 				}
@@ -455,24 +486,39 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "zone_id": p.ID()})
 }
 
-func (s *Server) popNextQueueItem(zoneID string, expectedGen uint64) (api.QueueItem, bool) {
+func (s *Server) persistZoneQueue(zoneID string, items []api.QueueItem) {
+	if s.store == nil {
+		return
+	}
+	_ = s.store.ReplaceZoneQueue(zoneID, items)
+}
+
+func (s *Server) popNextQueueItem(zoneID string, expectedGen uint64, finishedItem *api.QueueItem) (api.QueueItem, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if expectedGen != 0 {
 		if am, ok := s.activeMedia[zoneID]; !ok || am.Gen != expectedGen {
+			s.mu.Unlock()
 			return api.QueueItem{}, false
 		}
 	}
+	if finishedItem != nil && s.repeatQueue[zoneID] && (finishedItem.MediaID != "" || finishedItem.Path != "") {
+		s.queues[zoneID] = append(s.queues[zoneID], *finishedItem)
+	}
 	q := s.queues[zoneID]
 	if len(q) == 0 {
+		s.mu.Unlock()
 		return api.QueueItem{}, false
 	}
 	next := q[0]
+	var remaining []api.QueueItem
 	if len(q) == 1 {
 		delete(s.queues, zoneID)
 	} else {
-		s.queues[zoneID] = q[1:]
+		remaining = append([]api.QueueItem(nil), q[1:]...)
+		s.queues[zoneID] = remaining
 	}
+	s.mu.Unlock()
+	s.persistZoneQueue(zoneID, remaining)
 	return next, true
 }
 
@@ -485,8 +531,47 @@ func (s *Server) handleQueueGet(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.RLock()
 	items := append([]api.QueueItem(nil), s.queues[p.ID()]...)
+	repQueue := s.repeatQueue[p.ID()]
 	s.mu.RUnlock()
-	writeJSON(w, http.StatusOK, map[string]any{"zone_id": p.ID(), "count": len(items), "items": items})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"zone_id":      p.ID(),
+		"count":        len(items),
+		"repeat_queue": repQueue,
+		"items":        items,
+	})
+}
+
+func (s *Server) handleQueueRepeat(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ZoneID  string `json:"zone_id"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.getZone(req.ZoneID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	s.mu.Lock()
+	if req.Enabled {
+		s.repeatQueue[p.ID()] = true
+	} else {
+		delete(s.repeatQueue, p.ID())
+	}
+	qLen := len(s.queues[p.ID()])
+	s.mu.Unlock()
+	if s.store != nil {
+		_ = s.store.SetZoneRepeatQueue(p.ID(), req.Enabled)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":       "ok",
+		"zone_id":      p.ID(),
+		"repeat_queue": req.Enabled,
+		"queue_len":    qLen,
+	})
 }
 
 func (s *Server) handleQueueAdd(w http.ResponseWriter, r *http.Request) {
@@ -561,8 +646,10 @@ func (s *Server) handleQueueAdd(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	s.queues[p.ID()] = append(s.queues[p.ID()], toAdd...)
-	qLen := len(s.queues[p.ID()])
+	updated := append([]api.QueueItem(nil), s.queues[p.ID()]...)
+	qLen := len(updated)
 	s.mu.Unlock()
+	s.persistZoneQueue(p.ID(), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "zone_id": p.ID(), "added": len(toAdd), "queue_len": qLen})
 }
 
@@ -580,6 +667,7 @@ func (s *Server) handleQueueClear(w http.ResponseWriter, r *http.Request) {
 	cleared := len(s.queues[p.ID()])
 	delete(s.queues, p.ID())
 	s.mu.Unlock()
+	s.persistZoneQueue(p.ID(), nil)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "zone_id": p.ID(), "cleared": cleared})
 }
 
@@ -593,7 +681,7 @@ func (s *Server) handleNext(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	nextItem, ok := s.popNextQueueItem(p.ID(), 0)
+	nextItem, ok := s.popNextQueueItem(p.ID(), 0, nil)
 	if !ok {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("queue for zone %q is empty", p.ID()))
 		return

@@ -154,3 +154,46 @@ func TestBookmarksSubscriptionsEpisodesUsageAndInbox(t *testing.T) {
 		t.Fatalf("ListInboxRequests(all) = (%+v, %v)", allInbox, err)
 	}
 }
+
+func TestZoneQueueAndRepeatPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "queues.sqlite")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	items := []api.QueueItem{
+		{MediaID: "m1", Path: "/a/1.flac", Title: "Track 1", Artist: "Artist A", Repeat: 1},
+		{MediaID: "m2", Path: "/a/2.flac", Title: "Track 2", Artist: "Artist A", Repeat: 1},
+	}
+	if err := st.ReplaceZoneQueue("office", items); err != nil {
+		t.Fatalf("ReplaceZoneQueue: %v", err)
+	}
+	if err := st.SetZoneRepeatQueue("office", true); err != nil {
+		t.Fatalf("SetZoneRepeatQueue: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	qs, err := reopened.LoadAllZoneQueues()
+	if err != nil || len(qs["office"]) != 2 || qs["office"][1].MediaID != "m2" {
+		t.Fatalf("LoadAllZoneQueues = (%+v, %v)", qs, err)
+	}
+	rq, err := reopened.LoadAllZoneRepeatQueue()
+	if err != nil || !rq["office"] {
+		t.Fatalf("LoadAllZoneRepeatQueue = (%+v, %v)", rq, err)
+	}
+	if err := reopened.ReplaceZoneQueue("office", nil); err != nil {
+		t.Fatalf("clear ReplaceZoneQueue: %v", err)
+	}
+	qs2, err := reopened.LoadAllZoneQueues()
+	if err != nil || len(qs2["office"]) != 0 {
+		t.Fatalf("expected empty queue after clear, got %+v", qs2)
+	}
+}
